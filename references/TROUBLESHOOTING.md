@@ -24,9 +24,41 @@
 
 - Agent status comes from OSC 7501 reporting. Claude Code reports natively. Some agents
   (e.g. older AtomCode builds) do not; `team.mjs status` then shows `unknown` while the terminal
-  is alive. Use `hc read <terminal> --lines 40` to check progress.
-- On Windows, AtomCode can report via hooks that write OSC 7501 to the ancestor console; if you
-  use that setup, a fresh AtomCode session must be started after installing the hooks.
+  is alive. Use `hc read <terminal> --lines 40` to check progress. Since v0.5.0 `status` and
+  `brief` print this hint themselves, and `brief` lists `unknown` lanes as needing attention.
+- On Windows, install AtomCode's reporter in one step:
+  `node scripts/team.mjs hooks install atomcode [--data-dir <AtomCode data dir>]`. It writes
+  `herdr-osc7501.cs`, compiles `herdr-osc7501.exe` (needs the .NET Framework `csc.exe`, present on
+  standard Windows), merges 5 hooks into `hooks.json` (others preserved, old file backed up as
+  `hooks.json.bak`), then verify with `hooks status atomcode`. **Start a fresh AtomCode session**
+  (new worker/tab) so the hooks load; a session that was already open keeps its old hook set.
+- If `hooks install` says csc was not found, install .NET Framework 4.x or run
+  `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` availability check; on non-Windows the
+  command exits with a clear "Windows only" error — use the agent's native reporting or read the
+  screen with `hc read`.
+
+## Gated workflow: `assign`, `approve`, or pending proposal errors
+
+- `pending proposal` on `assign`: the worker is still in `proposal` stage. Review
+  `proposals/<task-id>.md`, then run `approve <lane>`; only after stage returns to `implement`
+  (or after the task is accepted) can the next task be assigned.
+- `approve` refuses because no proposal file: the worker may still be writing it (`status` should
+  show `working`) or the report was `blocked`/`failed`; read the report tail or
+  `hc read <terminal> --lines 40` before retrying.
+- `approve` refuses because the worker is working/blocked: wait for the turn to finish, answer a
+  blocked worker with `send`, or use `--force` only after checking the screen.
+- `brief` says `proposal ready` — do **not** run `accept`; run `approve <lane> [--note "..."]`.
+
+## Audit gate errors (`auditor` / hard-to-undo)
+
+- `accept` refuses an auditor pass without `--audit-of <task-id>` (or `Audit of:` in the task):
+  pass the audited task id explicitly.
+- `auditor report lacks "AUDIT: PASS"`: the auditor must include a line with `AUDIT: PASS` (or
+  `AUDIT: ISSUES`); have it rewrite the report or use `--force` with a note after manual review.
+- `hard-to-undo task requires an auditor pass first`: assign an `auditor` lane with
+  `Audit of: <task-id>`, let it write `AUDIT: PASS`, then `accept <auditor> --audit-of <task-id>`.
+- `read-only <role> lane changed files: ...`: reviewer/analyst/auditor lanes must not edit files
+  when the task has no `Own`; revert the changes or reassign implementation to an implementer lane.
 
 ## `assign` refuses: "worker is busy"
 
@@ -94,9 +126,24 @@
 
 - `remember` rejects text that looks like credentials (API keys, tokens, passwords, private keys);
   rephrase without the secret.
+- Duplicate entries (same text ignoring spacing/punctuation) are refused; the existing entry is
+  kept. Invalid type (not `pref|fact|pitfall|decision`) or `--ttl-days` outside 1..3650 is an error.
 - Memory caps apply per owner; run `memory list` and `memory forget <owner> <n>` to free room.
+  Expired entries (`@expires` passed) are ignored on injection and removed by `memory prune`.
+- With more than 12 active entries only the most relevant (task/lane words, tags, `pref` and
+  `decision`) are injected; `memory show <owner>` displays entry counts and injection info.
 - Roles/memory are injected on `up`/`recover`; restart or `recover` a live worker to refresh its
-  bootstrap, or message it the lesson directly.
+  bootstrap, or message it the lesson directly. `accept --learn "lesson"` saves a lesson only on a
+  pass (duplicates are skipped and noted in `verdict.learned`).
+
+## Lane limit / stats / backend
+
+- `--max-lanes N` accepts 1..8 (default 4). More than 4 lanes prints a warning but works; more than
+  the configured value tells you to raise `--max-lanes 5..8`. Prefer ≤4 lanes for real work.
+- `stats [--json]` summarizes tasks, reports, verdicts, memory (active/expired) and audits; if
+  numbers look stale, check `status` first — stats are read from disk files and `team.json`.
+- `HC_TEAM_BACKEND` currently accepts only `herdr`; anything else exits with a usage error by
+  design (the adapter is the extension point for a future backend).
 
 ## `down` / cleanup
 

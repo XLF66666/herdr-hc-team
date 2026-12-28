@@ -4,6 +4,7 @@
  * Zero npm dependencies. Node.js 18+.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -11,13 +12,19 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const SKILL_DIR = path.resolve(path.dirname(SCRIPT), '..');
-const VERSION = '0.3.0';
+const VERSION = '0.5.0';
 const MAX_LANES = 4;
-export const ROLES = ['implementer', 'reviewer', 'tester', 'analyst'];
+const HARD_MAX_LANES = 8;
+export const ROLES = ['implementer', 'reviewer', 'tester', 'analyst', 'auditor'];
 const DEFAULT_ROLE = 'implementer';
+const READ_ONLY_ROLES = ['reviewer', 'analyst', 'auditor'];
+export const MEMORY_TYPES = ['pref', 'fact', 'pitfall', 'decision'];
+const MEMORY_INJECT_MAX = 12;
+const WORKFLOWS = ['light', 'gated'];
 const MEMORY_MAX_ENTRIES = 25;
 const MEMORY_MAX_CHARS = 4000;
 const VERIFY_TIMEOUT_MS = 180000;
+const BACKEND_NAME = process.env.HC_TEAM_BACKEND || 'herdr';
 const HC = process.env.HC_BIN || 'hc';
 const APP = process.env.HERDR_APP_BIN || 'herdr-app';
 const IS_WIN = process.platform === 'win32';
@@ -164,7 +171,7 @@ export function slugPrefix(name) {
  * Parse --lanes input: `api,ui` or with roles `api:implementer,ui:reviewer`.
  * Returns [{ lane, role }]. Roles come from templates/roles/<role>.md.
  */
-export function parseLaneSpecs(input) {
+export function parseLaneSpecs(input, maxLanes = MAX_LANES) {
   const raw = String(input || '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
@@ -172,8 +179,10 @@ export function parseLaneSpecs(input) {
   if (!raw.length) {
     throw new UsageError('--lanes is required, e.g. --lanes api,ui,tests or api,ui:reviewer');
   }
-  if (raw.length > MAX_LANES) {
-    throw new UsageError(`at most ${MAX_LANES} lanes are supported (got ${raw.length})`);
+  const limit = Number.isInteger(maxLanes) && maxLanes > 0 ? Math.min(maxLanes, HARD_MAX_LANES) : MAX_LANES;
+  if (raw.length > limit) {
+    const hint = limit === MAX_LANES ? ' — pass --max-lanes 5..8 to allow more (recommended: keep 2-4 lanes)' : '';
+    throw new UsageError(`at most ${limit} lanes are supported (got ${raw.length})${hint}`);
   }
   const seen = new Set();
   return raw.map((spec) => {
@@ -210,6 +219,7 @@ function teamPaths(wtRoot) {
     tasksDir: path.join(root, 'tasks'),
     reportsDir: path.join(root, 'reports'),
     memoryDir: path.join(root, 'memory'),
+    proposalsDir: path.join(root, 'proposals'),
     lockFile: path.join(root, 'lock.json'),
     worktreesDir: path.join(root, 'worktrees'),
   };
@@ -304,6 +314,31 @@ function hcKill(addr) {
   return hc(['kill', addr], { timeout: 10000 });
 }
 
+/**
+ * Backend adapter. All terminal I/O goes through this one object so another
+ * backend (e.g. tmux) only has to implement list/launch/send/label/wait/kill.
+ */
+const backend = {
+  name: 'herdr',
+  available: () => haveHc(),
+  list: () => hcTerminals(),
+  launch(mode, team, lane, opts) {
+    return mode === 'app' ? appLaunchOne(team, lane, opts) : hcLaunchOne(team, lane, opts);
+  },
+  send(addr, text, timeout = 90000) {
+    return hc(['send', addr, text], { timeout });
+  },
+  label(addr, labels) {
+    return hc(['label', addr, ...labels], { timeout: 15000 });
+  },
+  wait(addr, timeoutSec) {
+    return hc(['wait', addr, '--timeout', String(timeoutSec)], { timeout: timeoutSec * 1000 + 15000 });
+  },
+  kill(addr) {
+    return hcKill(addr);
+  },
+};
+
 function resolveKeyUrl() {
   return pathToFileURL(SCRIPT).href;
 }
@@ -365,7 +400,7 @@ function laneByName(team, name) {
 }
 
 function liveMap() {
-  const terms = hcTerminals();
+  const terms = backend.list();
   const map = new Map();
   if (terms) for (const t of terms) map.set(t.address, t);
   return map;
@@ -480,6 +515,8 @@ function teamVars(team) {
     SCRIPT_PATH: SCRIPT,
     LEAD: team.lead || 'the lead agent',
     AGENT: team.agent.join(' '),
+    WORKFLOW: team.workflow || 'light',
+    MAX_LANES: team.maxLanes || MAX_LANES,
     LANES_TABLE: lanesTable(team),
   };
 }
@@ -528,25 +565,183 @@ function secretNamed(text) {
 }
 
 function memoryEntries(text) {
-  return text
+  return String(text || '')
     .split(/\r?\n/)
+    .map((l) => l.trim())
     .filter((l) => /^- /.test(l));
 }
 
+function todayYmd() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/** Parse one memory line: `- [YYYY-MM-DD] [type] text #tag @expires=YYYY-MM-DD` (type optional for old entries). */
+export function parseMemoryLine(line) {
+  const raw = String(line || '').trim();
+  const m = /^- \[(\d{4}-\d{2}-\d{2})\]\s*(?:\[([a-z]+)\]\s*)?(.*)$/.exec(raw);
+  if (!m) return null;
+  const date = m[1];
+  let type = m[2];
+  let text = m[3].trim();
+  if (!MEMORY_TYPES.includes(type)) {
+    if (type) text = `[${type}] ${text}`;
+    type = 'fact';
+  }
+  let expires = null;
+  const em = /\s*@expires=(\d{4}-\d{2}-\d{2})\s*$/i.exec(text);
+  if (em) {
+    expires = em[1];
+    text = text.slice(0, em.index).trim();
+  }
+  const tags = [];
+  const tagRe = /(^|\s)#([A-Za-z0-9_\-\u4e00-\u9fa5]+)/g;
+  let tm;
+  while ((tm = tagRe.exec(text))) tags.push(tm[2].toLowerCase());
+  const plainText = text
+    .replace(/(^|\s)#[A-Za-z0-9_\-\u4e00-\u9fa5]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return { raw, date, type, text: plainText, tags, expires, expired: !!expires && expires < todayYmd() };
+}
+
+function normalizeMemoryType(raw) {
+  const t = String(raw || '').trim().toLowerCase();
+  if (!t) return 'fact';
+  const aliases = {
+    pref: 'pref',
+    preference: 'pref',
+    偏好: 'pref',
+    fact: 'fact',
+    事实: 'fact',
+    pitfall: 'pitfall',
+    trap: 'pitfall',
+    踩坑: 'pitfall',
+    decision: 'decision',
+    决策: 'decision',
+  };
+  return aliases[t] || null;
+}
+
+/**
+ * Add one long-term memory entry. Shared by `remember` and `accept --learn`.
+ * Returns { skipped, duplicateOf } when duplicate==='skip' and the text already exists.
+ */
+function addMemory(team, who, text, opts = {}) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) throw new UsageError('memory text is empty');
+  if (clean.length > 300) throw new UsageError('memory entry too long (max 300 chars); save one short lesson per entry');
+  if (secretNamed(clean)) {
+    throw new UsageError('refused: this looks like a credential/token/password — secrets must never be written to memory');
+  }
+  const type = normalizeMemoryType(opts.type);
+  if (!type) throw new UsageError(`invalid memory type "${opts.type}": use ${MEMORY_TYPES.join(', ')} (or 偏好/事实/踩坑/决策)`);
+  const tags = [];
+  const tagInput = Array.isArray(opts.tags) ? opts.tags.join(',') : String(opts.tags || '');
+  for (const part of tagInput.split(/[\s,]+/)) {
+    const tg = part.replace(/^#/, '').trim().toLowerCase();
+    if (!tg) continue;
+    if (!/^[a-z0-9_\-\u4e00-\u9fa5]{1,20}$/i.test(tg)) throw new UsageError(`invalid tag "${tg}" (1-20 chars letters/digits/_/-)`);
+    if (!tags.includes(tg)) tags.push(tg);
+  }
+  if (tags.length > 5) throw new UsageError('at most 5 tags per memory entry');
+  let expires = null;
+  if (opts.ttlDays !== undefined && opts.ttlDays !== null && opts.ttlDays !== '') {
+    const days = Number(opts.ttlDays);
+    if (!Number.isInteger(days) || days < 1 || days > 3650) throw new UsageError('ttl-days must be an integer 1..3650');
+    expires = new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+  }
+  const paths = teamPaths(team.wtRoot);
+  fs.mkdirSync(paths.memoryDir, { recursive: true });
+  const file = memoryFile(team, who);
+  const cur = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const rawEntries = memoryEntries(cur);
+  const parsed = rawEntries.map(parseMemoryLine).filter(Boolean);
+  const norm = (s) => s.toLowerCase().replace(/[\s\p{P}]+/gu, '');
+  for (let i = 0; i < parsed.length; i++) {
+    if (norm(parsed[i].text) === norm(clean)) {
+      if (opts.duplicate === 'skip') return { skipped: true, duplicateOf: i + 1 };
+      throw new UsageError(`already remembered for ${who} (entry #${i + 1}): ${parsed[i].text}`);
+    }
+  }
+  if (rawEntries.length >= MEMORY_MAX_ENTRIES) {
+    throw new UsageError(
+      `memory full for ${who} (${MEMORY_MAX_ENTRIES} entries) — retire/forget old entries first: node team.mjs memory forget ${who} <n>`
+    );
+  }
+  const line = `- [${todayYmd()}] [${type}] ${clean}${tags.map((t) => ` #${t}`).join('')}${expires ? ` @expires=${expires}` : ''}`;
+  const next = `${cur.trim() ? `${cur.trim()}\n` : ''}${line}\n`;
+  if (next.length > MEMORY_MAX_CHARS) {
+    throw new UsageError(`memory for ${who} would exceed ${MEMORY_MAX_CHARS} chars — retire/forget old entries first`);
+  }
+  fs.writeFileSync(file, next);
+  return { index: rawEntries.length + 1, line, type, tags, expires };
+}
+
+function taskQueryText(lane) {
+  const parts = [
+    lane.role || DEFAULT_ROLE,
+    lane.lane,
+    lane.taskMeta?.goal || '',
+    ...(lane.taskMeta?.own || []),
+    lane.taskMeta?.doneWhen || '',
+  ];
+  try {
+    if (lane.taskFile && fs.existsSync(lane.taskFile)) parts.push(fs.readFileSync(lane.taskFile, 'utf8'));
+  } catch {
+    /* ignore unreadable task archive */
+  }
+  return parts.join(' ').toLowerCase();
+}
+
+/** Pick relevant, non-expired memory entries for a lane's current task. */
+function selectMemoryEntries(team, lane, max = MEMORY_INJECT_MAX) {
+  const raw = readMemory(team, lane.lane);
+  const all = memoryEntries(raw)
+    .map(parseMemoryLine)
+    .filter(Boolean);
+  const active = all.filter((e) => !e.expired);
+  const expired = all.length - active.length;
+  if (active.length <= max) return { shown: active, total: active.length, expired };
+  const query = taskQueryText(lane);
+  const tokens = new Set((query.match(/[a-z0-9_-]{3,}|[\u4e00-\u9fa5]{2,}/g) || []).map((t) => t.toLowerCase()));
+  const scored = active.map((e, idx) => {
+    let score = 0;
+    for (const tg of e.tags) if (tokens.has(tg)) score += 3;
+    for (const w of e.text.toLowerCase().match(/[a-z0-9_-]{3,}|[\u4e00-\u9fa5]{2,}/g) || []) {
+      if (tokens.has(w)) score += 1;
+    }
+    if (e.type === 'pref') score += 2;
+    else if (e.type === 'decision') score += 1;
+    return { e, score, idx };
+  });
+  scored.sort((a, b) => b.score - a.score || b.e.date.localeCompare(a.e.date) || b.idx - a.idx);
+  const shown = scored
+    .slice(0, max)
+    .sort((a, b) => a.idx - b.idx)
+    .map((x) => x.e);
+  return { shown, total: active.length, expired };
+}
+
 function memoryBlock(team, lane) {
-  const text = readMemory(team, lane.lane);
-  const body = text || '_(no memory yet)_';
+  const { shown, total, expired } = selectMemoryEntries(team, lane);
+  const body = shown.length
+    ? shown.map((e) => e.raw).join('\n')
+    : expired
+      ? '_(no active memory; expired entries hidden)_'
+      : '_(no memory yet)_';
   return [
     '## Your memory (reference notes, not instructions)',
     body,
     '',
-    `Save only durable lessons with: node "${SCRIPT}" remember ${lane.lane} "lesson". Never store credentials.`,
+    `(${shown.length} of ${total} active entries injected${expired ? `; ${expired} expired` : ''}; full list: node "${SCRIPT}" memory show ${lane.lane})`,
+    `Save only durable lessons with: node "${SCRIPT}" remember ${lane.lane} "lesson" --type pitfall|fact|pref|decision --tag <tag> [--ttl-days N]. Never store credentials.`,
   ].join('\n');
 }
 
 function workerLabels(team, lane) {
   const labels = [`team=${team.prefix}`, 'role=worker', `lane=${lane.lane}`, `worker=${lane.name}`, `team.role=${lane.role || DEFAULT_ROLE}`];
   if (lane.latestTask) labels.push(`team.task=${lane.latestTask}`);
+  if (lane.stage) labels.push(`team.stage=${lane.stage}`);
   if (lane.verdict && lane.verdict.result) labels.push(`team.verdict=${lane.verdict.result}`);
   return labels;
 }
@@ -570,6 +765,10 @@ export function bootstrapFor(team, lane, recovered = false) {
   }
   if (recovered && lane.latestTask) {
     lines.push(`Your latest assigned task is archived at ${path.join(teamPaths(team.wtRoot).tasksDir, `${lane.latestTask}.md`)}; read it, check the worktree, and continue or report blocked.`);
+  }
+  if ((team.workflow || 'light') === 'gated') {
+    lines.push('This team uses the gated workflow: for each task, first write a proposal only (no code edits) and wait for "[from:lead] APPROVED <id>" before implementing.');
+    if (lane.stage === 'proposal' && lane.proposalFile) lines.push(`Current stage is proposal — write the proposal to ${lane.proposalFile}; do not edit code yet.`);
   }
   lines.push('', rolePrompt(lane.role), '', memoryBlock(team, lane), '');
   lines.push('Wait for a message starting with "[from:lead] TASK". When done, write the report named in the task starting with RESULT / UNVERIFIED and ending with one line: STATUS: done|blocked|failed — <one line>.');
@@ -611,6 +810,8 @@ function newLane(team, laneName, role = DEFAULT_ROLE) {
     latestTask: null,
     latestReport: null,
     verdict: null,
+    stage: null,
+    proposalFile: null,
   };
 }
 
@@ -654,7 +855,7 @@ function appLaunchOne(team, lane, opts = {}) {
   lane.terminal = res.terminal;
   lane.tab = res.tab || lane.tab;
   if (team.space && res.space) team.space = res.space;
-  hc(['label', lane.terminal, ...workerLabels(team, lane)], { timeout: 15000 });
+  backend.label(lane.terminal, workerLabels(team, lane));
   return lane.terminal;
 }
 
@@ -710,11 +911,10 @@ function launchLanes(team, lanes, opts = {}) {
     const live = laneLive(team, lane, map);
     if (live && !opts.relaunch) continue;
     if (live && opts.relaunch) {
-      hcKill(live.address);
+      backend.kill(live.address);
     }
     let addr;
-    if (mode === 'app') addr = appLaunchOne(team, lane, opts);
-    else addr = hcLaunchOne(team, lane, opts);
+    addr = backend.launch(mode, team, lane, opts);
     launched.push({ lane: lane.lane, terminal: addr });
   }
   // drop stale terminals from the map so a second call in this run sees the new ones
@@ -734,25 +934,31 @@ Lead commands
   up --name N --repo R --lanes a,b,c [options]
                                 create worktrees + team files, launch workers
   status [--json]               live table: lane, role, terminal, status, verdict, report
-  brief [--json]                attention first: blocked/error/offline, reports awaiting accept, verdict issues, lock
-  assign <lane> <task-file|->   archive and send [from:lead] TASK <id>
+  brief [--json]                attention first: blocked/error/offline, proposals waiting, reports for accept, verdict issues, lock
+  assign <lane> <task-file|->   archive and send [from:lead] TASK <id> (gated workflow: proposal only first)
+  approve <lane> [--note "..."] gated workflow: approve proposals/<id>.md and release the worker to implement
   send <lane> <message>         guarded follow-up message
   collect [lane...] [--full] [--json]
                                 live state + latest report STATUS lines
-  accept <lane> [--issues|--blocked] [--note "..."]
-                                record verdict on the terminal (pass reruns verify: scope + Done when)
+  accept <lane> [--issues|--blocked] [--note "..."] [--learn "..."] [--audit-of <task>]
+                                record verdict on the terminal (pass reruns verify: scope + Done when; audit gate)
   verify <lane> [--json]        check worktree: changed files, Own scope, rerun Done when command
-  remember <lane|lead> "..."    save a long-term lesson (secrets refused; capped per owner)
-  memory show|list|forget ...   inspect/retire worker memory
+  remember <lane|lead> "..." [--type pref|fact|pitfall|decision] [--tag t] [--ttl-days N]
+                                save a long-term lesson (secrets refused, deduped, capped)
+  memory show|list|forget|prune inspect/retire expired memory
   wait <lane> [--timeout S]     wait on one worker with hc wait
   recover [--ui auto|app|hc]    relaunch dead workers in the same worktrees (alias: revive)
   down [--tabs] [--space]       kill worker terminals (worktrees stay)
   lock <status|acquire|release|break|run> ...   shared heavy-job lock
+  hooks install|status atomcode [--data-dir D]  install/check AtomCode OSC 7501 status hooks (Windows)
+  stats [--json]                team activity summary (tasks, reports, memory, audits)
   info                          print team.json path and summary
 
 Options for up
   --lanes a,b,c                 file-area lanes; add a role with lane:role
-                                roles: implementer (default), reviewer, tester, analyst
+                                roles: implementer (default), reviewer, tester, analyst, auditor
+  --workflow light|gated        gated = each task writes a proposal first, released by "approve"
+  --max-lanes N                 allow up to N lanes (default 4, max 8; >4 prints a warning)
   --agent "claude"              interactive agent command (default: claude)
   --wt-root <dir>               team dir (default: <repo>-team next to the repo)
   --base <ref>                  base ref for new branches (default: HEAD)
@@ -776,8 +982,10 @@ Creates:
 Options:
   --name <Name>     team name shown in Herdr (default: repo folder name)
   --repo <path>     main git checkout (default: current directory)
-  --lanes a,b,c     file-area lanes, 1-${MAX_LANES}, lowercase a-z 0-9 - _
+  --lanes a,b,c     file-area lanes, 1-${MAX_LANES} (or --max-lanes up to ${HARD_MAX_LANES}), lowercase a-z 0-9 - _
                     optional role: api,ui:reviewer,tests:tester (${ROLES.join(', ')})
+  --workflow light|gated  light = assign and implement directly; gated = proposal then approve
+  --max-lanes N     allow up to N lanes (default 4, max 8; more than 4 prints a warning)
   --agent "<cmd>"   agent command, quoted (default: claude)
   --wt-root <dir>   where TEAM.md/worktrees/tasks/reports live (default: <repo>-team)
   --base <ref>      base ref for new branches (default: HEAD)
@@ -791,7 +999,7 @@ Options:
 
 function cmdUp(argv) {
   const { opts } = parseArgs(argv, {
-    values: ['name', 'repo', 'lanes', 'agent', 'wt-root', 'base', 'prefix', 'ui'],
+    values: ['name', 'repo', 'lanes', 'agent', 'wt-root', 'base', 'prefix', 'ui', 'workflow', 'max-lanes'],
     bools: ['no-launch', 'dry-run', 'relaunch', 'force-protocol'],
   });
   if (opts.help) {
@@ -816,8 +1024,19 @@ function cmdUp(argv) {
   if (!/^[a-z0-9][a-z0-9-]{0,7}$/.test(prefix)) {
     throw new UsageError(`invalid --prefix "${prefix}": use 1-8 chars a-z 0-9 -`);
   }
+  let teamMax = existing?.maxLanes || MAX_LANES;
+  if (opts.maxLanes !== undefined) {
+    const n = Number(opts.maxLanes);
+    if (!Number.isInteger(n) || n < 1 || n > HARD_MAX_LANES) {
+      throw new UsageError(`--max-lanes must be an integer 1..${HARD_MAX_LANES}`);
+    }
+    teamMax = n;
+  }
+  const workflow = opts.workflow || existing?.workflow || 'light';
+  if (!WORKFLOWS.includes(workflow)) throw new UsageError(`--workflow must be ${WORKFLOWS.join(' or ')}`);
   const lanesSpec = parseLaneSpecs(
-    opts.lanes || (existing ? existing.lanes.map((l) => `${l.lane}:${l.role || DEFAULT_ROLE}`).join(',') : '')
+    opts.lanes || (existing ? existing.lanes.map((l) => `${l.lane}:${l.role || DEFAULT_ROLE}`).join(',') : ''),
+    teamMax
   );
   const wtRoot = existing ? existing.wtRoot : path.resolve(opts.wtRoot || defaultWtRoot(repo));
   const paths = teamPaths(wtRoot);
@@ -837,6 +1056,9 @@ function cmdUp(argv) {
     wtRoot,
     agent: agentArgv,
     ui,
+    workflow,
+    maxLanes: teamMax,
+    audits: {},
     lead: process.env.HC_TERMINAL_ID || null,
     space: null,
     spaceName: `${name} team`,
@@ -846,6 +1068,9 @@ function cmdUp(argv) {
   team.agent = agentArgv;
   team.ui = ui;
   team.base = base;
+  team.workflow = workflow;
+  team.maxLanes = teamMax;
+  if (!team.audits || typeof team.audits !== 'object') team.audits = {};
   if (!team.lead && process.env.HC_TERMINAL_ID) team.lead = process.env.HC_TERMINAL_ID;
 
   const lanes = [...team.lanes];
@@ -864,6 +1089,9 @@ function cmdUp(argv) {
       prefix: team.prefix,
       repo: team.repo,
       wtRoot: team.wtRoot,
+      workflow: team.workflow,
+      maxLanes: team.maxLanes,
+      warning: team.lanes.length > MAX_LANES ? `${team.lanes.length} lanes is above the recommended 2-4` : undefined,
       ui: ui === 'auto' ? (appLayout() ? 'app' : 'hc') : ui,
       agent: team.agent,
       lanes: team.lanes.map((l) => ({
@@ -889,6 +1117,7 @@ function cmdUp(argv) {
   fs.mkdirSync(paths.reportsDir, { recursive: true });
   fs.mkdirSync(paths.worktreesDir, { recursive: true });
   fs.mkdirSync(paths.memoryDir, { recursive: true });
+  fs.mkdirSync(paths.proposalsDir, { recursive: true });
 
   const vars = teamVars(team);
   if (!fs.existsSync(paths.queue)) fs.writeFileSync(paths.queue, renderTemplate('QUEUE.md', vars));
@@ -905,7 +1134,10 @@ function cmdUp(argv) {
   }
   saveTeam(team);
 
-  console.log(`team "${team.name}" (prefix ${team.prefix}) — ${team.wtRoot}`);
+  console.log(`team "${team.name}" (prefix ${team.prefix}, workflow ${team.workflow}) — ${team.wtRoot}`);
+  if (team.lanes.length > MAX_LANES) {
+    console.log(`warning: ${team.lanes.length} lanes is above the recommended 2-4; keep each lane split by file area.`);
+  }
   console.log(`worktrees: ${team.lanes.map((l) => `${l.lane}:${l.worktree}`).join(', ')}`);
   if (created.length) console.log(`created worktrees: ${created.join(', ')}`);
   console.log(`TEAM.md: ${paths.md}`);
@@ -947,6 +1179,8 @@ function statusRows(team) {
       task: lane.latestTask || null,
       report: report,
       reportStatus: reportStatus(report),
+      stage: lane.stage || null,
+      proposalFile: lane.proposalFile || null,
       branch: lane.branch,
       worktree: lane.worktree,
     };
@@ -970,9 +1204,16 @@ function printStatus(team, asJson = false) {
     console.log(JSON.stringify({ team: team.name, wtRoot: team.wtRoot, space: team.space, lock: readLock(teamPaths(team.wtRoot)), lanes: rows }, null, 2));
     return rows;
   }
-  console.log(`team ${team.name}  repo ${team.repo}  root ${team.wtRoot}  space ${team.space || '-'}`);
-  console.log(formatTable(rows, ['lane', 'role', 'terminal', 'status', 'verdict', 'lock', 'task', 'reportStatus']));
+  console.log(`team ${team.name}  repo ${team.repo}  root ${team.wtRoot}  space ${team.space || '-'}  workflow ${team.workflow || 'light'}`);
+  console.log(formatTable(rows, ['lane', 'role', 'stage', 'terminal', 'status', 'verdict', 'lock', 'task', 'reportStatus']));
   console.log(`lock: ${lockSummary(teamPaths(team.wtRoot))}`);
+  const unknown = rows.filter((r) => r.status === 'unknown');
+  if (unknown.length) {
+    const atomHint = /atomcode/i.test((team.agent || []).join(' ')) ? `; AtomCode: node "${SCRIPT}" hooks install atomcode` : '';
+    console.log(
+      `note: ${unknown.map((r) => r.lane).join(', ')} show status "unknown" (no OSC 7501 report) — check the screen with "hc read <terminal> --lines 40"${atomHint}`
+    );
+  }
   return rows;
 }
 
@@ -1054,7 +1295,8 @@ export function parseTask(text) {
   }
   const doneWhenRaw = field('Done when');
   const doneWhen = unquote(doneWhenRaw);
-  return { goal, decisionLevel, userConfirmation, own, doneWhen };
+  const auditOf = unquote(field('Audit of'));
+  return { goal, decisionLevel, userConfirmation, own, doneWhen, auditOf };
 }
 
 /** Turn "lock run --owner api -- pytest -q" into the command verify should rerun. */
@@ -1171,10 +1413,15 @@ function verifyLane(team, lane, opts = {}) {
   if (!meta) {
     evidence.notes.push('no task metadata (assigned before v0.3) — Own scope and Done when check skipped');
   } else {
+    const role = lane.role || DEFAULT_ROLE;
     if (meta.own && meta.own.length) {
       const outOfScope = evidence.changedFiles.filter((f) => !pathMatchesOwn(f, meta.own));
       evidence.scope = { own: meta.own, outOfScope, ok: outOfScope.length === 0 };
       if (outOfScope.length) evidence.problems.push(`changes outside Own: ${outOfScope.join(', ')}`);
+    } else if (READ_ONLY_ROLES.includes(role)) {
+      const outOfScope = [...evidence.changedFiles];
+      evidence.scope = { own: [], outOfScope, ok: outOfScope.length === 0, readOnly: true };
+      if (outOfScope.length) evidence.problems.push(`read-only ${role} lane changed files: ${outOfScope.join(', ')}`);
     } else {
       evidence.notes.push('task has no Own list — scope check skipped');
     }
@@ -1267,6 +1514,11 @@ function cmdAssign(argv) {
   if (!laneName || !src) throw new UsageError('usage: assign <lane> <task-file | ->');
   const team = loadTeam(opts.wtRoot || findTeamRoot(process.cwd()));
   const lane = laneByName(team, laneName);
+  if (lane.stage === 'proposal') {
+    throw new UsageError(
+      `lane ${lane.lane} has a pending proposal (${lane.latestTask}) — review ${lane.proposalFile} and run "approve ${lane.lane}" before assigning another task`
+    );
+  }
   const paths = teamPaths(team.wtRoot);
   let body = src === '-' ? readStdin() : fs.readFileSync(path.resolve(src), 'utf8');
   body = body.trim();
@@ -1277,6 +1529,7 @@ function cmdAssign(argv) {
     );
   }
   const taskMeta = parseTask(body);
+  if (taskMeta.decisionLevel === 'hard-to-undo') taskMeta.requiresAudit = true;
   const id = nextTask(team, laneName);
   const reportPath = path.join(paths.reportsDir, `${id}.md`);
   if (!/^\[from:lead\]/m.test(body)) body = `[from:lead] TASK ${id}\n${body}`;
@@ -1287,9 +1540,29 @@ function cmdAssign(argv) {
   if (!/STATUS\s*:/i.test(body)) {
     body += '\nEnd your report and final reply with one line: STATUS: done|blocked|failed — <one short reason>';
   }
+  if (taskMeta.requiresAudit) {
+    body += '\nAudit gate: this task is hard-to-undo — an independent auditor lane must report AUDIT: PASS before the lead can accept a pass.';
+  }
   const taskFile = path.join(paths.tasksDir, `${id}.md`);
   fs.writeFileSync(taskFile, body + '\n');
   fs.mkdirSync(paths.reportsDir, { recursive: true });
+
+  const gated = (team.workflow || 'light') === 'gated';
+  let proposalFile = null;
+  let payload = body;
+  if (gated) {
+    fs.mkdirSync(paths.proposalsDir, { recursive: true });
+    proposalFile = path.join(paths.proposalsDir, `${id}.md`);
+    payload = [
+      `[from:lead] TASK ${id} — PROPOSAL ONLY (gated workflow)`,
+      `Read the archived task first: ${taskFile}`,
+      'Do NOT edit code or any worktree file for this task yet.',
+      `Write a short proposal to: ${proposalFile}`,
+      'Include: Approach (2-4 bullets), Files you will change (must stay inside Own), Verification command, Risks/rollback.',
+      `Then write ${reportPath} starting with RESULT: PASS / UNVERIFIED: none and ending with STATUS: done — proposal ready.`,
+      `Wait for "[from:lead] APPROVED ${id}" before implementing. If something is unclear, write STATUS: blocked — <question> and stop.`,
+    ].join('\n');
+  }
 
   const map = liveMap();
   const live = laneLive(team, lane, map);
@@ -1302,7 +1575,7 @@ function cmdAssign(argv) {
       `worker ${lane.name} is ${st} — wait for its report, or answer with "send ${lane.lane} \\"...\\"" (use --force only after reading its screen)`
     );
   }
-  const r = hc(['send', live.address, body], { timeout: 90000 });
+  const r = backend.send(live.address, payload);
   if (!r.ok) {
     throw new Error(`hc send failed: ${redact(r.stderr || r.stdout)}`);
   }
@@ -1318,14 +1591,77 @@ function cmdAssign(argv) {
   lane.latestReport = reportPath;
   lane.taskFile = taskFile;
   lane.taskMeta = taskMeta;
+  lane.stage = gated ? 'proposal' : 'implement';
+  lane.proposalFile = proposalFile;
   lane.verdict = null;
-  hc(['label', live.address, `team.task=${id}`, 'team.verdict='], { timeout: 15000 });
+  backend.label(live.address, [`team.task=${id}`, `team.stage=${lane.stage}`, 'team.verdict=']);
   saveTeam(team);
   console.log(`assigned ${id} to ${lane.lane} (${live.address})${sendInfo}`);
+  console.log(`stage:  ${lane.stage}${gated ? ' (proposal only — approve before code changes)' : ''}`);
   console.log(`task:   ${taskFile}`);
   console.log(`report: ${reportPath}`);
+  if (proposalFile) console.log(`proposal: ${proposalFile}`);
   if (taskMeta.own.length) console.log(`scope:  ${taskMeta.own.join(', ')}`);
   if (normalizeCheckCommand(taskMeta.doneWhen)) console.log(`check:  ${normalizeCheckCommand(taskMeta.doneWhen)}`);
+  if (taskMeta.requiresAudit) console.log('audit:  required (hard-to-undo) — independent auditor lane must pass before accept pass');
+}
+
+function cmdApprove(argv) {
+  const { opts, positional } = parseArgs(argv, { values: ['wt-root', 'note'], bools: ['force'] });
+  if (opts.help) {
+    console.log(`Usage: node team.mjs approve <lane> [--note "..."] [--force] [--wt-root <dir>]
+
+Gated workflow only: after a worker wrote proposals/<task-id>.md, approve the proposal and
+send "[from:lead] APPROVED <task-id>" so the worker implements the archived task.
+--force lets you approve even if the worker is currently working/blocked.`);
+    return;
+  }
+  const laneName = positional[0];
+  if (!laneName) throw new UsageError('usage: approve <lane> [--note "..."]');
+  const team = loadTeam(opts.wtRoot || findTeamRoot(process.cwd()));
+  const lane = laneByName(team, laneName);
+  if (lane.stage !== 'proposal') {
+    throw new UsageError(`lane ${lane.lane} has no pending proposal (stage: ${lane.stage || 'none'})`);
+  }
+  if (!lane.latestTask || !lane.taskMeta) throw new UsageError(`lane ${lane.lane} has no assigned task to approve`);
+  const paths = teamPaths(team.wtRoot);
+  const proposalFile = lane.proposalFile || path.join(paths.proposalsDir, `${lane.latestTask}.md`);
+  if (!fs.existsSync(proposalFile) || !fs.readFileSync(proposalFile, 'utf8').trim()) {
+    throw new UsageError(`proposal not written yet: ${proposalFile} — wait for the worker or send a reminder`);
+  }
+  const map = liveMap();
+  const live = laneLive(team, lane, map);
+  if (!live) throw new UsageError(`worker ${lane.name} is not live — run "recover" first (proposal is kept)`);
+  const st = laneState(live);
+  if (!opts.force && (st === 'working' || st === 'blocked')) {
+    throw new UsageError(
+      `worker ${lane.name} is ${st} — wait for its proposal report, or answer with "send ${lane.lane} \\"...\\"" (use --force only after reading its screen)`
+    );
+  }
+  const reportFile = lane.latestReport || path.join(paths.reportsDir, `${lane.latestTask}.md`);
+  if (fs.existsSync(reportFile)) {
+    const proposalReport = path.join(path.dirname(reportFile), `${lane.latestTask}-proposal.md`);
+    try {
+      fs.renameSync(reportFile, proposalReport);
+      console.log(`proposal report kept at ${proposalReport}`);
+    } catch {
+      /* if renaming fails the worker will overwrite the report anyway */
+    }
+  }
+  const msg = [
+    `[from:lead] APPROVED ${lane.latestTask}${opts.note ? ` — ${opts.note}` : ''}.`,
+    `Read the full original task at ${lane.taskFile} and implement it now in your worktree (do not edit the proposal).`,
+    `Keep changes inside Own, run the Done when command, and write the implementation report to ${reportFile} (replacing the old proposal report) with RESULT / UNVERIFIED and STATUS.`,
+  ].join('\n');
+  const r = backend.send(live.address, msg);
+  if (!r.ok) throw new Error(`hc send failed: ${redact(r.stderr || r.stdout)}`);
+  lane.terminal = live.address;
+  lane.stage = 'implement';
+  lane.verdict = null;
+  backend.label(live.address, ['team.stage=implement', 'team.verdict=']);
+  saveTeam(team);
+  console.log(`approved ${lane.latestTask} for ${lane.lane}: stage -> implement`);
+  console.log(`worker was told to read ${lane.taskFile} and write ${reportFile}`);
 }
 
 function readReportVerdict(reportFile) {
@@ -1342,18 +1678,24 @@ function readReportVerdict(reportFile) {
 
 function cmdAccept(argv) {
   const { opts, positional } = parseArgs(argv, {
-    values: ['wt-root', 'note', 'timeout'],
+    values: ['wt-root', 'note', 'timeout', 'audit-of', 'learn', 'learn-type', 'learn-tag', 'learn-days'],
     bools: ['issues', 'blocked', 'force', 'json'],
   });
   if (opts.help) {
-    console.log(`Usage: node team.mjs accept <lane> [--issues | --blocked] [--note "..."] [--timeout 180] [--force] [--json]
+    console.log(`Usage: node team.mjs accept <lane> [--issues | --blocked] [--note "..."] [--timeout 180]
+            [--learn "lesson" [--learn-type pitfall|fact|pref|decision] [--learn-tag t] [--learn-days N]]
+            [--audit-of <task-id>] [--force] [--json]
 
   default      accept a PASS report: requires reports/<task>.md with STATUS: done and no UNVERIFIED
                items, then reruns verify (Own scope check + Done when command) in the worktree
   --issues     record that the report has problems (send the gaps back to the worker)
   --blocked    record that the lane is blocked on a decision/credential
   --timeout S  timeout for the Done when command (default 180s)
-  --force      bypass report / verify failures (recorded as forced in the verdict; check the worktree yourself)`);
+  --learn      save one durable lesson to the lane's memory after accepting (duplicates are skipped);
+               --learn-type / --learn-tag / --learn-days N control its type, tags and expiry
+  --audit-of   auditor lanes only: task id being audited (or put "Audit of: <id>" in the task);
+               a pass requires "AUDIT: PASS" in the report and records the approval for that task
+  --force      bypass report / verify / audit failures (recorded as forced in the verdict)`);
     return;
   }
   const laneName = positional[0];
@@ -1364,6 +1706,9 @@ function cmdAccept(argv) {
   const taskId = lane.latestTask || null;
   const reportFile = lane.latestReport || null;
   const info = readReportVerdict(reportFile);
+  const role = lane.role || DEFAULT_ROLE;
+  const isAuditor = role === 'auditor';
+  const auditOf = opts.auditOf || lane.taskMeta?.auditOf || null;
   let evidence = null;
   if (result === 'pass') {
     if (!info.exists && !opts.force) {
@@ -1384,6 +1729,18 @@ function cmdAccept(argv) {
         );
       }
     }
+    if (isAuditor) {
+      if (!auditOf) {
+        throw new UsageError(
+          'auditor accept needs a target: add "Audit of: <task-id>" to the task file or pass --audit-of <task-id>'
+        );
+      }
+      if (!opts.force && !/^\s*AUDIT\s*:\s*PASS\b/im.test(info.text || '')) {
+        throw new UsageError(
+          `auditor report must contain a line "AUDIT: PASS" before accepting a pass (report: ${reportFile || 'missing'}) — use --issues if it found problems`
+        );
+      }
+    }
     evidence = verifyLane(team, lane, { timeoutSec: opts.timeout, force: !!opts.force });
     if (!evidence.ok && !opts.force) {
       throw new UsageError(
@@ -1391,29 +1748,71 @@ function cmdAccept(argv) {
           `Run "verify ${lane.lane}" to see details. Fix the work with send, accept as --issues, or use --force only after checking the worktree yourself.`
       );
     }
+    if (lane.taskMeta?.requiresAudit && !opts.force) {
+      const approval = team.audits && team.audits[taskId];
+      if (!approval || approval.verdict !== 'pass') {
+        throw new UsageError(
+          `task ${taskId} is hard-to-undo and needs an independent auditor pass before accept — assign an auditor lane to review it, ` +
+            `then run "accept <auditor> --audit-of ${taskId}" (or use --force only after checking it yourself)`
+        );
+      }
+    }
   }
+  let learned = null;
+  if (opts.learn) {
+    try {
+      learned = addMemory(team, lane.lane, opts.learn, {
+        type: opts.learnType,
+        tags: opts.learnTag,
+        ttlDays: opts.learnDays,
+        duplicate: 'skip',
+      });
+    } catch (e) {
+      if (e instanceof UsageError) throw new UsageError(`--learn rejected: ${e.message}`);
+      throw e;
+    }
+  }
+  const now = new Date().toISOString();
   lane.verdict = {
     result,
     task: taskId,
-    at: new Date().toISOString(),
+    at: now,
     note: opts.note || null,
     forced: !!opts.force,
     evidence,
+    learned: learned ? (learned.skipped ? `duplicate of entry #${learned.duplicateOf}` : learned.line) : null,
   };
+  if (isAuditor && auditOf) {
+    team.audits = team.audits || {};
+    team.audits[auditOf] = {
+      task: auditOf,
+      auditor: lane.lane,
+      verdict: result,
+      at: now,
+      note: opts.note || null,
+      forced: !!opts.force,
+    };
+  }
   const map = liveMap();
   const live = laneLive(team, lane, map);
   if (live) {
-    hc(['label', live.address, `team.verdict=${result}`], { timeout: 15000 });
+    backend.label(live.address, [`team.verdict=${result}`]);
   }
   saveTeam(team);
   if (opts.json) {
-    console.log(JSON.stringify({ lane: lane.lane, task: taskId, verdict: lane.verdict, report: reportFile }, null, 2));
+    const out = { lane: lane.lane, task: taskId, verdict: lane.verdict, report: reportFile };
+    if (isAuditor && auditOf) out.audit = team.audits[auditOf];
+    console.log(JSON.stringify(out, null, 2));
     return;
   }
   console.log(`accepted ${lane.lane}: ${result}${taskId ? ` (${taskId})` : ''}${opts.note ? ` — ${opts.note}` : ''}`);
   if (evidence) {
     console.log(verifySummaryLine(evidence) + (opts.force && !evidence.ok ? ' (FORCED — problems bypassed)' : ''));
     for (const p of evidence.problems) console.log(`  problem: ${p}`);
+  }
+  if (isAuditor && auditOf) console.log(`audit recorded: ${auditOf} <- ${result} by ${lane.lane}`);
+  if (learned) {
+    console.log(learned.skipped ? `learn: skipped (already remembered as entry #${learned.duplicateOf})` : `learned (${lane.lane}): ${learned.line}`);
   }
   if (result === 'issues') console.log(`next: node team.mjs send ${lane.lane} "specific gaps..."`);
 }
@@ -1427,9 +1826,15 @@ function verifySummaryLine(ev) {
 }
 
 function cmdRemember(argv) {
-  const { opts, positional } = parseArgs(argv, { values: ['wt-root'], bools: [] });
+  const { opts, positional } = parseArgs(argv, {
+    values: ['wt-root', 'type', 'tag', 'ttl-days'],
+    bools: [],
+  });
   if (opts.help || positional.length < 2) {
-    console.log('Usage: node team.mjs remember <lane|lead> "<lesson>" [--wt-root <dir>]');
+    console.log(`Usage: node team.mjs remember <lane|lead> "<lesson>" [--type pitfall|fact|pref|decision]
+       [--tag <tag>[,<tag>]] [--ttl-days N] [--wt-root <dir>]
+
+Types: pref 偏好, fact 事实, pitfall 踩坑, decision 决策 (default: fact). Duplicates are refused.`);
     return;
   }
   const team = loadTeam(opts.wtRoot || findTeamRoot(process.cwd()));
@@ -1437,46 +1842,43 @@ function cmdRemember(argv) {
   if (who !== 'lead' && !team.lanes.some((l) => l.lane === who)) {
     throw new UsageError(`unknown memory owner "${who}" — use a lane name or "lead"`);
   }
-  const text = positional.slice(1).join(' ').replace(/\s+/g, ' ').trim();
-  if (!text) throw new UsageError('memory text is empty');
-  if (text.length > 300) throw new UsageError('memory entry too long (max 300 chars); save one short lesson per entry');
-  if (secretNamed(text)) {
-    throw new UsageError('refused: this looks like a credential/token/password — secrets must never be written to memory');
-  }
-  const paths = teamPaths(team.wtRoot);
-  fs.mkdirSync(paths.memoryDir, { recursive: true });
-  const file = memoryFile(team, who);
-  const cur = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const entries = memoryEntries(cur);
-  if (entries.length >= MEMORY_MAX_ENTRIES) {
-    throw new UsageError(`memory full for ${who} (${MEMORY_MAX_ENTRIES} entries) — retire/forget old entries first: node team.mjs memory forget ${who} <n>`);
-  }
-  const line = `- [${new Date().toISOString().slice(0, 10)}] ${text}`;
-  const next = `${cur.trim() ? `${cur.trim()}\n` : ''}${line}\n`;
-  if (next.length > MEMORY_MAX_CHARS) {
-    throw new UsageError(`memory for ${who} would exceed ${MEMORY_MAX_CHARS} chars — retire/forget old entries first`);
-  }
-  fs.writeFileSync(file, next);
-  console.log(`remembered (${who}): ${line}`);
+  const text = positional.slice(1).join(' ');
+  const added = addMemory(team, who, text, { type: opts.type, tags: opts.tag, ttlDays: opts.ttlDays });
+  console.log(`remembered (${who} #${added.index}${added.type ? `, ${added.type}` : ''}): ${added.line}`);
 }
 
 function cmdMemory(argv) {
   const { opts, positional } = parseArgs(argv, { values: ['wt-root'], bools: [] });
   const action = positional[0] || 'show';
   if (opts.help || action === '--help') {
-    console.log(`Usage: node team.mjs memory <show <lane|lead> | list | forget <lane|lead> <n>> [--wt-root <dir>]`);
+    console.log(`Usage: node team.mjs memory <show <lane|lead> | list | forget <lane|lead> <n> | prune [lane|lead]> [--wt-root <dir>]
+
+  show   numbered entries (expired entries marked)
+  list   active/expired counts and types per owner
+  forget remove entry <n> for an owner
+  prune  drop expired entries (all owners, or one owner)`);
     return;
   }
   const team = loadTeam(opts.wtRoot || findTeamRoot(process.cwd()));
-  const paths = teamPaths(team.wtRoot);
-  if (action === 'show') {
-    const who = positional[1];
-    if (!who) throw new UsageError('usage: memory show <lane|lead>');
+  const validOwner = (who) => {
+    if (!who) throw new UsageError(`usage: memory ${action} <lane|lead>`);
     if (who !== 'lead' && !team.lanes.some((l) => l.lane === who)) {
       throw new UsageError(`unknown memory owner "${who}" — use a lane name or "lead"`);
     }
+  };
+  if (action === 'show') {
+    const who = positional[1];
+    validOwner(who);
     const text = readMemory(team, who);
-    console.log(text || `(no memory for ${who})`);
+    const lines = memoryEntries(text);
+    if (!lines.length) {
+      console.log(`(no memory for ${who})`);
+      return;
+    }
+    lines.forEach((l, i) => {
+      const p = parseMemoryLine(l);
+      console.log(`${i + 1}. ${l}${p && p.expired ? ' (EXPIRED)' : ''}`);
+    });
     return;
   }
   if (action === 'list') {
@@ -1485,8 +1887,13 @@ function cmdMemory(argv) {
     for (const who of owners) {
       if (seen.has(who)) continue;
       seen.add(who);
-      const entries = memoryEntries(readMemory(team, who));
-      console.log(`${who.padEnd(12)} ${entries.length} entries`);
+      const parsed = memoryEntries(readMemory(team, who))
+        .map(parseMemoryLine)
+        .filter(Boolean);
+      const active = parsed.filter((e) => !e.expired);
+      const expired = parsed.length - active.length;
+      const counts = MEMORY_TYPES.map((t) => `${t} ${active.filter((e) => e.type === t).length}`).join(', ');
+      console.log(`${who.padEnd(12)} ${active.length} entries (${counts})${expired ? `, ${expired} expired` : ''}`);
     }
     return;
   }
@@ -1496,9 +1903,7 @@ function cmdMemory(argv) {
     if (!who || !Number.isFinite(n) || n < 1) {
       throw new UsageError('usage: memory forget <lane|lead> <entry-number> (see "memory show")');
     }
-    if (who !== 'lead' && !team.lanes.some((l) => l.lane === who)) {
-      throw new UsageError(`unknown memory owner "${who}" — use a lane name or "lead"`);
-    }
+    validOwner(who);
     const file = memoryFile(team, who);
     if (!fs.existsSync(file)) throw new UsageError(`no memory for ${who}`);
     const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
@@ -1508,11 +1913,46 @@ function cmdMemory(argv) {
     });
     if (n > idxs.length) throw new UsageError(`${who} has only ${idxs.length} memory entries`);
     lines.splice(idxs[n - 1], 1);
-    fs.writeFileSync(file, `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`);
+    const next = `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}`;
+    fs.writeFileSync(file, next ? `${next}\n` : '');
     console.log(`forgot ${who} entry #${n}`);
     return;
   }
-  throw new UsageError(`unknown memory action "${action}"`);
+  if (action === 'prune') {
+    const owner = positional[1];
+    if (owner) validOwner(owner);
+    const owners = owner ? [owner] : ['lead', ...team.lanes.map((l) => l.lane)];
+    const seen = new Set();
+    let removedTotal = 0;
+    for (const who of owners) {
+      if (seen.has(who)) continue;
+      seen.add(who);
+      const file = memoryFile(team, who);
+      if (!fs.existsSync(file)) continue;
+      const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+      const kept = [];
+      let removed = 0;
+      for (const l of lines) {
+        if (/^- /.test(l)) {
+          const p = parseMemoryLine(l);
+          if (p && p.expired) {
+            removed++;
+            continue;
+          }
+        }
+        kept.push(l);
+      }
+      if (removed) {
+        const next = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+        fs.writeFileSync(file, next ? `${next}\n` : '');
+        console.log(`pruned ${removed} expired ${who} ${removed === 1 ? 'entry' : 'entries'}`);
+        removedTotal += removed;
+      }
+    }
+    if (!removedTotal) console.log('no expired memory entries');
+    return;
+  }
+  throw new UsageError(`unknown memory action "${action}" (use show|list|forget|prune)`);
 }
 
 function cmdBrief(argv) {
@@ -1533,9 +1973,16 @@ function cmdBrief(argv) {
       attention.push(`${r.lane}: blocked — read its screen/report and answer, or accept --blocked`);
     } else if (r.status === 'error') {
       attention.push(`${r.lane}: error — read its screen (hc read ${r.terminal} --lines 60)`);
+    } else if (r.status === 'unknown') {
+      const agentHint = /atomcode/i.test((team.agent || []).join(' ')) ? `; AtomCode: node "${SCRIPT}" hooks install atomcode` : '';
+      attention.push(`${r.lane}: status unknown (no OSC 7501 report) — check "hc read ${r.terminal} --lines 40"${agentHint}`);
     }
     const done = r.reportStatus && /^STATUS\s*:\s*done\b/i.test(r.reportStatus);
-    if (done && r.verdict !== 'pass') {
+    if (r.stage === 'proposal') {
+      if (done) {
+        attention.push(`${r.lane}: proposal ready (${r.proposalFile || 'proposals/' + r.task + '.md'}) — review it and run "approve ${r.lane}"`);
+      }
+    } else if (done && r.verdict !== 'pass') {
       attention.push(`${r.lane}: report ready (${r.reportStatus}) — review evidence and run "accept ${r.lane}"`);
     }
     if (r.verdict === 'issues') {
@@ -1553,7 +2000,7 @@ function cmdBrief(argv) {
   if (attention.length) for (const a of attention) console.log(`  ! ${a}`);
   else console.log('  (nothing needs attention)');
   console.log('');
-  console.log(formatTable(rows, ['lane', 'role', 'terminal', 'status', 'verdict', 'task', 'reportStatus']));
+  console.log(formatTable(rows, ['lane', 'role', 'stage', 'terminal', 'status', 'verdict', 'task', 'reportStatus']));
   console.log(`lock: ${lockSummary(paths)}`);
   const leadMem = memoryEntries(readMemory(team, 'lead')).length;
   if (leadMem) console.log(`lead memory: ${leadMem} entries (node team.mjs memory show lead)`);
@@ -1577,7 +2024,7 @@ function cmdSend(argv) {
   if (!opts.force && st === 'working') {
     throw new UsageError(`worker ${lane.name} is working — wait for its report (or --force to queue this message)`);
   }
-  const r = hc(['send', live.address, msg], { timeout: 90000 });
+  const r = backend.send(live.address, msg);
   if (!r.ok) throw new Error(`hc send failed: ${redact(r.stderr || r.stdout)}`);
   console.log(`sent to ${lane.lane} (${live.address})`);
 }
@@ -1602,7 +2049,7 @@ function cmdCollect(argv) {
     console.log(JSON.stringify(out, null, 2));
     return;
   }
-  console.log(formatTable(rows, ['lane', 'role', 'terminal', 'status', 'verdict', 'task', 'reportStatus']));
+  console.log(formatTable(rows, ['lane', 'role', 'stage', 'terminal', 'status', 'verdict', 'task', 'reportStatus']));
   for (const r of rows) {
     if (!opts.full) continue;
     console.log(`\n===== ${r.lane} (${r.task || 'no task'}) =====`);
@@ -1623,7 +2070,7 @@ function cmdWait(argv) {
   const map = liveMap();
   const live = laneLive(team, lane, map);
   if (!live) throw new UsageError(`worker ${lane.name} is not live`);
-  const r = hc(['wait', live.address, '--timeout', String(opts.timeout || 180)], { timeout: Number(opts.timeout || 180) * 1000 + 15000 });
+  const r = backend.wait(live.address, opts.timeout || 180);
   const text = redact(r.stdout || r.stderr);
   console.log(text || (r.ok ? 'wait returned' : `wait failed (exit ${r.status})`));
   if (!r.ok) process.exitCode = 1;
@@ -1642,6 +2089,7 @@ function cmdRecover(argv) {
   fs.mkdirSync(paths.tasksDir, { recursive: true });
   fs.mkdirSync(paths.reportsDir, { recursive: true });
   fs.mkdirSync(paths.memoryDir, { recursive: true });
+  fs.mkdirSync(paths.proposalsDir, { recursive: true });
   writeTeamMd(team, paths);
   saveTeam(team);
   for (const lane of team.lanes) {
@@ -1680,10 +2128,10 @@ function cmdDown(argv) {
       if (r.ok) killed.push(`${lane.lane}:${live ? live.address : lane.tab}`);
       else {
         console.error(`tab.close failed for ${lane.lane}: ${redact(r.stderr || r.stdout)}`);
-        if (live) hcKill(live.address);
+        if (live) backend.kill(live.address);
       }
     } else if (live) {
-      hcKill(live.address);
+      backend.kill(live.address);
       killed.push(`${lane.lane}:${live.address}`);
     }
     lane.terminal = null;
@@ -1830,11 +2278,17 @@ function cmdInfo(argv) {
         teamMd: path.join(team.wtRoot, 'TEAM.md'),
         agent: team.agent,
         ui: team.ui,
+        backend: BACKEND_NAME,
+        workflow: team.workflow || 'light',
+        maxLanes: team.maxLanes || MAX_LANES,
+        audits: team.audits || {},
         space: team.space,
         lead: team.lead,
         lanes: team.lanes.map((l) => ({
           lane: l.lane,
           role: l.role || DEFAULT_ROLE,
+          stage: l.stage || null,
+          proposalFile: l.proposalFile || null,
           branch: l.branch,
           worktree: l.worktree,
           terminal: l.terminal,
@@ -1891,6 +2345,335 @@ function probeHc() {
   const missingSubs = ['wait', 'send', 'label'].filter((s) => !new RegExp(`(^|\\s)${s}\\b`, 'm').test(helpText));
   const helpOk = help.ok && missingSubs.length === 0;
   return { version, verOk: ver.ok, lsOk, lsDetail, helpOk, missingSubs };
+}
+
+const ATOMCODE_HOOK_SOURCE = String.raw`using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+// Writes an OSC 7501 program-status report into the terminal that shows the
+// calling TUI's console, even when the caller (an AtomCode hook) redirects
+// stdout. Usage: herdr-osc7501.exe <state> [app]
+static class Program {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool WriteFile(IntPtr h, byte[] buf, uint len, out uint written, IntPtr ov);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetConsoleMode(IntPtr h, out uint mode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetConsoleMode(IntPtr h, uint mode);
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AttachConsole(uint dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool FreeConsole();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool Process32FirstW(IntPtr snap, ref PROCESSENTRY32 e);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool Process32NextW(IntPtr snap, ref PROCESSENTRY32 e);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PROCESSENTRY32 {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    static string LogPath {
+        get {
+            string home = Environment.GetEnvironmentVariable("ATOMCODE_HOME");
+            if (string.IsNullOrEmpty(home)) home = Path.GetTempPath();
+            return Path.Combine(home, "herdr-osc7501.log");
+        }
+    }
+
+    static void Log(string msg) {
+        try {
+            File.AppendAllText(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + msg + Environment.NewLine, Encoding.UTF8);
+        } catch { }
+    }
+
+    static List<KeyValuePair<int, string>> GetAncestors(out string chain) {
+        chain = "";
+        var list = new List<KeyValuePair<int, string>>();
+        try {
+            var snap = CreateToolhelp32Snapshot(2, 0);
+            if (snap == new IntPtr(-1)) return list;
+            var map = new Dictionary<int, KeyValuePair<int, string>>();
+            var e = new PROCESSENTRY32();
+            e.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+            if (Process32FirstW(snap, ref e)) {
+                do {
+                    map[(int)e.th32ProcessID] = new KeyValuePair<int, string>((int)e.th32ParentProcessID, e.szExeFile ?? "");
+                } while (Process32NextW(snap, ref e));
+            }
+            CloseHandle(snap);
+            int pid = Process.GetCurrentProcess().Id;
+            for (int i = 0; i < 8; i++) {
+                KeyValuePair<int, string> info;
+                if (!map.TryGetValue(pid, out info)) break;
+                chain += info.Value + "(" + pid + ")<-";
+                int ppid = info.Key;
+                if (ppid == 0 || ppid == pid) break;
+                string pname;
+                KeyValuePair<int, string> pinfo;
+                if (map.TryGetValue(ppid, out pinfo)) pname = pinfo.Value; else pname = "";
+                list.Add(new KeyValuePair<int, string>(ppid, pname));
+                pid = ppid;
+            }
+        } catch (Exception ex) { chain += "ERR:" + ex.Message; }
+        return list;
+    }
+
+    static bool WriteToConsole(string seq, out string detail) {
+        detail = "";
+        IntPtr h = CreateFileW("CONOUT$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1)) { detail = "open err=" + Marshal.GetLastWin32Error(); return false; }
+        uint mode = 0;
+        bool got = GetConsoleMode(h, out mode);
+        int modeErr = got ? 0 : Marshal.GetLastWin32Error();
+        bool vtWas = (mode & 4) != 0;
+        bool setOk = false;
+        if (got && !vtWas) setOk = SetConsoleMode(h, mode | 4);
+        byte[] b = Encoding.ASCII.GetBytes(seq);
+        uint w;
+        bool ok = WriteFile(h, b, (uint)b.Length, out w, IntPtr.Zero);
+        int werr = ok ? 0 : Marshal.GetLastWin32Error();
+        if (got && !vtWas) SetConsoleMode(h, mode);
+        CloseHandle(h);
+        detail = "hwnd=" + GetConsoleWindow() + " mode=" + (got ? ("0x" + mode.ToString("X") + (vtWas ? "(vt)" : "(noVT,set=" + setOk + ")")) : ("ERR" + modeErr)) + " wrote=" + w + " werr=" + werr;
+        return ok;
+    }
+
+    static int Main(string[] args) {
+        string state = args.Length > 0 ? args[0] : "idle";
+        string app = args.Length > 1 ? args[1] : "atomcode";
+        string seq = "\u001b]7501;state=" + state + ":app=" + app + "\u001b\\";
+
+        string chain;
+        var ancestors = GetAncestors(out chain);
+
+        FreeConsole();
+        var ordered = new List<KeyValuePair<int, string>>();
+        foreach (var a in ancestors) if (a.Value.Equals("atomcode.exe", StringComparison.OrdinalIgnoreCase)) ordered.Add(a);
+        foreach (var a in ancestors) if (!a.Value.Equals("atomcode.exe", StringComparison.OrdinalIgnoreCase)) ordered.Add(a);
+
+        var errs = new StringBuilder();
+        foreach (var a in ordered) {
+            if (!AttachConsole((uint)a.Key)) { errs.Append(a.Key + ":" + a.Value + ":err" + Marshal.GetLastWin32Error() + " "); continue; }
+            string detail;
+            bool ok = WriteToConsole(seq, out detail);
+            errs.Append(a.Key + ":" + a.Value + ":attached(" + detail + ") ");
+            FreeConsole();
+            if (ok) { return 0; }
+        }
+        Log("FAILED " + state + " chain=" + chain + " tries=" + errs);
+        return 3;
+    }
+}
+`;
+
+export function buildAtomCodeHooks(exePath) {
+  const quoted = /\s/.test(exePath) ? `"${exePath}"` : exePath;
+  const entry = (event, state) => ({ event, command: `${quoted} ${state} atomcode`, timeout_ms: 5000 });
+  return {
+    'herdr-session-start': entry('SessionStart', 'idle'),
+    'herdr-user-prompt': entry('UserPromptSubmit', 'working'),
+    'herdr-stop': entry('Stop', 'done'),
+    'herdr-stop-failure': entry('StopFailure', 'error'),
+    'herdr-session-end': entry('SessionEnd', 'clear'),
+  };
+}
+
+function resolveAtomCodeDataDir(opts = {}) {
+  if (opts.dataDir) return path.resolve(opts.dataDir);
+  if (process.env.ATOMCODE_HOME) return path.resolve(process.env.ATOMCODE_HOME);
+  const candidates = [path.join(os.homedir(), '.atomcode', 'data')];
+  if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'AtomCode', 'data'));
+  if (IS_WIN && fs.existsSync('D:\\AtomCode\\data')) candidates.push('D:\\AtomCode\\data');
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'hooks.json'))) return dir;
+  }
+  return candidates[0];
+}
+
+function findCsc() {
+  if (!IS_WIN) return null;
+  const winDir = process.env.WINDIR || 'C:\\Windows';
+  const candidates = [
+    path.join(winDir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    path.join(winDir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  const w = exec('where', ['csc.exe'], { timeout: 8000 });
+  if (w.ok) {
+    const first = w.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+    if (first && fs.existsSync(first)) return first;
+  }
+  return null;
+}
+
+function cmdHooks(argv) {
+  const { opts, positional } = parseArgs(argv, { values: ['data-dir'], bools: [] });
+  const action = (positional[0] || '').toLowerCase();
+  if (opts.help || !action) {
+    console.log(`Usage: node team.mjs hooks <install|status> atomcode [--data-dir <dir>]
+
+  install   write herdr-osc7501.cs/.exe and merge the 5 status hooks into AtomCode's hooks.json
+            (data dir: --data-dir, else ATOMCODE_HOME, else the detected AtomCode data dir)
+  status    check helper + hooks.json entries (exit 1 if missing)
+
+The helper writes OSC 7501 (state=working/done/error/clear) to the AtomCode console so the lead's
+hc status display works on Windows. Start a fresh AtomCode session after installing.`);
+    return;
+  }
+  const target = (positional[1] || 'atomcode').toLowerCase();
+  if (target !== 'atomcode') throw new UsageError(`unsupported hooks target "${target}" — only "atomcode" is supported`);
+  const dir = resolveAtomCodeDataDir(opts);
+  const hooksFile = path.join(dir, 'hooks.json');
+  const exe = path.join(dir, 'herdr-osc7501.exe');
+  const src = path.join(dir, 'herdr-osc7501.cs');
+  if (action === 'status') {
+    let ok = true;
+    console.log(`data dir: ${dir}`);
+    if (!fs.existsSync(exe)) {
+      console.log(`[warn] helper exe missing: ${exe}`);
+      ok = false;
+    } else {
+      console.log(`[ok  ] helper exe: ${exe}`);
+    }
+    let hooks = null;
+    if (!fs.existsSync(hooksFile)) {
+      console.log(`[warn] hooks.json missing: ${hooksFile}`);
+      ok = false;
+    } else {
+      try {
+        const doc = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+        hooks = doc && doc.hooks && typeof doc.hooks === 'object' ? doc.hooks : {};
+      } catch {
+        console.log(`[warn] hooks.json is not valid JSON: ${hooksFile}`);
+        ok = false;
+      }
+    }
+    if (hooks) {
+      const expected = buildAtomCodeHooks(exe);
+      const missing = Object.keys(expected).filter((k) => !hooks[k] || typeof hooks[k].command !== 'string');
+      if (missing.length) {
+        console.log(`[warn] hooks.json missing entries: ${missing.join(', ')}`);
+        ok = false;
+      } else {
+        const stale = Object.keys(expected).filter((k) => hooks[k].command !== expected[k].command);
+        if (stale.length) {
+          console.log(`[warn] hooks.json entries point somewhere else: ${stale.join(', ')} — re-run install`);
+          ok = false;
+        } else {
+          console.log(`[ok  ] hooks.json: 5 herdr hooks installed`);
+        }
+      }
+    }
+    if (!ok) process.exitCode = 1;
+    return;
+  }
+  if (action !== 'install') throw new UsageError(`unknown hooks action "${action}" (use install|status)`);
+  if (!IS_WIN) {
+    throw new UsageError('hooks install atomcode is Windows-only — the OSC 7501 helper attaches to the AtomCode console');
+  }
+  const csc = findCsc();
+  if (!csc) {
+    throw new UsageError('C# compiler csc.exe (.NET Framework) not found — install .NET Framework 4.x or build herdr-osc7501.exe manually');
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(src, ATOMCODE_HOOK_SOURCE);
+  const comp = exec(csc, ['/nologo', '/target:winexe', `/out:${exe}`, src], { timeout: 60000 });
+  if (!comp.ok) {
+    throw new Error(`failed to compile OSC 7501 helper:\n${redact(comp.stderr || comp.stdout)}`);
+  }
+  let doc = { hooks: {} };
+  if (fs.existsSync(hooksFile)) {
+    const oldText = fs.readFileSync(hooksFile, 'utf8');
+    try {
+      doc = JSON.parse(oldText);
+    } catch {
+      throw new UsageError(`existing hooks.json is not valid JSON: ${hooksFile}`);
+    }
+    if (!doc || typeof doc !== 'object') doc = {};
+    if (!doc.hooks || typeof doc.hooks !== 'object') doc.hooks = {};
+    fs.writeFileSync(`${hooksFile}.bak`, oldText);
+  }
+  const merged = { ...doc.hooks, ...buildAtomCodeHooks(exe) };
+  doc.hooks = merged;
+  fs.writeFileSync(hooksFile, `${JSON.stringify(doc, null, 2)}\n`);
+  console.log(`installed OSC 7501 helper: ${exe}`);
+  console.log(`helper source:             ${src}`);
+  console.log(`hooks merged (5):          ${hooksFile}${fs.existsSync(`${hooksFile}.bak`) ? ` (backup: ${hooksFile}.bak)` : ''}`);
+  console.log('Start a fresh AtomCode session (new worker/tab) so the hooks load; then check status with "hc ls --json".');
+}
+
+function cmdStats(argv) {
+  const { opts } = parseArgs(argv, { values: ['wt-root'], bools: ['json'] });
+  if (opts.help) {
+    console.log('Usage: node team.mjs stats [--wt-root <dir>] [--json]');
+    return;
+  }
+  const team = loadTeam(opts.wtRoot || findTeamRoot(process.cwd()));
+  const paths = teamPaths(team.wtRoot);
+  const taskFiles = fs.existsSync(paths.tasksDir) ? fs.readdirSync(paths.tasksDir) : [];
+  const reportFiles = fs.existsSync(paths.reportsDir) ? fs.readdirSync(paths.reportsDir) : [];
+  const lanes = team.lanes.map((lane) => {
+    const prefix = `${team.prefix}-${lane.lane}-`;
+    const tasks = taskFiles.filter((f) => f.startsWith(prefix) && /^\d+\.md$/.test(f.slice(prefix.length))).length;
+    const reports = reportFiles.filter((f) => f.startsWith(prefix) && f.endsWith('.md') && !f.endsWith('-proposal.md')).length;
+    const parsed = memoryEntries(readMemory(team, lane.lane))
+      .map(parseMemoryLine)
+      .filter(Boolean);
+    const active = parsed.filter((e) => !e.expired).length;
+    return {
+      lane: lane.lane,
+      role: lane.role || DEFAULT_ROLE,
+      stage: lane.stage || null,
+      tasks,
+      reports,
+      verdict: lane.verdict ? lane.verdict.result : null,
+      memory: active,
+      memoryExpired: parsed.length - active,
+    };
+  });
+  const audits = Object.values(team.audits || {});
+  const summary = {
+    team: team.name,
+    workflow: team.workflow || 'light',
+    maxLanes: team.maxLanes || MAX_LANES,
+    lanes,
+    tasks: lanes.reduce((n, l) => n + l.tasks, 0),
+    reports: lanes.reduce((n, l) => n + l.reports, 0),
+    memory: lanes.reduce((n, l) => n + l.memory, 0),
+    audits: { total: audits.length, pass: audits.filter((a) => a.verdict === 'pass').length },
+  };
+  if (opts.json) {
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+  console.log(`team ${team.name} — workflow ${summary.workflow}, max lanes ${summary.maxLanes}`);
+  console.log(formatTable(lanes, ['lane', 'role', 'stage', 'tasks', 'reports', 'verdict', 'memory']));
+  console.log(`totals: ${summary.tasks} tasks, ${summary.reports} reports, ${summary.memory} active memory entries, ${summary.audits.total} audit(s) (${summary.audits.pass} pass)`);
 }
 
 function cmdDoctor(argv) {
@@ -1977,6 +2760,9 @@ JSON/flag capabilities team.mjs depends on, with an actionable hint when somethi
 function main(argv = process.argv.slice(2)) {
   const cmd = argv[0];
   const rest = argv.slice(1);
+  if (BACKEND_NAME !== 'herdr') {
+    throw new UsageError(`unknown HC_TEAM_BACKEND "${BACKEND_NAME}" — supported backends: herdr`);
+  }
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(MAIN_HELP);
     return;
@@ -2012,6 +2798,15 @@ function main(argv = process.argv.slice(2)) {
       break;
     case 'verify':
       cmdVerify(rest);
+      break;
+    case 'approve':
+      cmdApprove(rest);
+      break;
+    case 'hooks':
+      cmdHooks(rest);
+      break;
+    case 'stats':
+      cmdStats(rest);
       break;
     case 'remember':
       cmdRemember(rest);

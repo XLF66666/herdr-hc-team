@@ -16,6 +16,8 @@ import {
   normalizeCheckCommand,
   pathMatchesOwn,
   bootstrapFor,
+  buildAtomCodeHooks,
+  parseMemoryLine,
   UsageError,
 } from '../scripts/team.mjs';
 
@@ -57,6 +59,10 @@ test('parseLaneSpecs supports roles', () => {
     { lane: 'tests', role: 'tester', roleExplicit: true },
   ]);
   assert.throws(() => parseLaneSpecs('api:boss'), /invalid role/);
+  assert.equal(parseLaneSpecs('api:auditor').length, 1);
+  assert.equal(parseLaneSpecs('a,b,c,d,e', 5).length, 5);
+  assert.throws(() => parseLaneSpecs('a,b,c,d,e'), /--max-lanes/);
+  assert.throws(() => parseLaneSpecs('a,b,c,d,e,f,g,h,i', 9), /at most 8/);
 });
 
 test('splitCommand handles quotes', () => {
@@ -460,6 +466,303 @@ test('integration: verify checks Own scope and Done when, accept records evidenc
     assert.equal(out.verdict.evidence.check.ok, true);
     assert.equal(out.verdict.evidence.check.exitCode, 0);
     assert.deepEqual(out.verdict.evidence.scope.own, ['README.md']);
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
+test('memory lines: parse types/tags/expiry and build AtomCode hooks', () => {
+  const p = parseMemoryLine('- [2026-12-29] [pitfall] run pytest first #testing #pytest @expires=2030-01-01');
+  assert.equal(p.type, 'pitfall');
+  assert.equal(p.text, 'run pytest first');
+  assert.deepEqual(p.tags, ['testing', 'pytest']);
+  assert.equal(p.expires, '2030-01-01');
+  assert.equal(p.expired, false);
+  const legacy = parseMemoryLine('- [2026-12-28] old style note');
+  assert.equal(legacy.type, 'fact');
+  assert.equal(legacy.text, 'old style note');
+
+  const hooks = buildAtomCodeHooks('D:\\AtomCode\\data\\herdr-osc7501.exe');
+  assert.deepEqual(Object.keys(hooks), [
+    'herdr-session-start',
+    'herdr-user-prompt',
+    'herdr-stop',
+    'herdr-stop-failure',
+    'herdr-session-end',
+  ]);
+  assert.equal(hooks['herdr-user-prompt'].event, 'UserPromptSubmit');
+  assert.equal(hooks['herdr-user-prompt'].command, 'D:\\AtomCode\\data\\herdr-osc7501.exe working atomcode');
+  const spaced = buildAtomCodeHooks('C:\\Program Files\\AtomCode\\herdr-osc7501.exe');
+  assert.equal(spaced['herdr-stop'].command, '"C:\\Program Files\\AtomCode\\herdr-osc7501.exe" done atomcode');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hcr-hooks-'));
+  try {
+    const st = runCli(['hooks', 'status', 'atomcode', '--data-dir', tmp]);
+    assert.equal(st.status, 1);
+    assert.match(st.stdout, /hooks\.json missing/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('integration: memory v2 types, dedupe, expiry/prune, relevant injection and accept --learn', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hcr-team-mem2-'));
+  const repo = path.join(tmp, 'repo');
+  const wtRoot = path.join(tmp, 'teamroot');
+  fs.mkdirSync(repo, { recursive: true });
+  git(['init', '-b', 'main'], repo);
+  git(['config', 'user.email', 'test@example.com'], repo);
+  git(['config', 'user.name', 'Test User'], repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n');
+  git(['add', '.'], repo);
+  git(['commit', '-m', 'init'], repo);
+
+  try {
+    let r = runCli(['up', '--name', 'Demo', '--repo', repo, '--lanes', 'api', '--wt-root', wtRoot, '--no-launch']);
+    assert.equal(r.status, 0, r.stderr);
+    const teamFile = path.join(wtRoot, 'team.json');
+    const memFile = path.join(wtRoot, 'memory', 'api.md');
+
+    r = runCli(['remember', 'api', 'Always run pytest -q before reporting', '--type', 'pitfall', '--tag', 'testing,pytest', '--wt-root', wtRoot]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(fs.readFileSync(memFile, 'utf8'), /\[pitfall\].*#testing #pytest/);
+    // duplicate (punctuation-insensitive) refused
+    r = runCli(['remember', 'api', 'Always run pytest -q before reporting!', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /already remembered/i);
+    // credentials still refused
+    r = runCli(['remember', 'api', 'api_key: sk-abcdefghijklmnopqrstuvwx', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /credential|secret/i);
+    // invalid type
+    r = runCli(['remember', 'api', 'some lesson', '--type', 'boss', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /invalid memory type/i);
+
+    // TTL entry: force it into the past, then check show/list/bootstrap/prune
+    r = runCli(['remember', 'api', 'Temporary old note', '--type', 'fact', '--ttl-days', '1', '--wt-root', wtRoot]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(fs.readFileSync(memFile, 'utf8'), /\[fact\].*@expires=\d{4}-\d{2}-\d{2}/);
+    fs.writeFileSync(memFile, fs.readFileSync(memFile, 'utf8').replace(/@expires=\d{4}-\d{2}-\d{2}/, '@expires=2000-01-01'));
+
+    r = runCli(['memory', 'show', 'api', '--wt-root', wtRoot]);
+    assert.match(r.stdout, /Temporary old note.*\(EXPIRED\)/);
+    assert.match(r.stdout, /Always run pytest/);
+    r = runCli(['memory', 'list', '--wt-root', wtRoot]);
+    assert.match(r.stdout, /api\s+1 entries \(pref 0, fact 0, pitfall 1, decision 0\), 1 expired/);
+
+    let team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    let lane = team.lanes.find((l) => l.lane === 'api');
+    let boot = bootstrapFor(team, lane);
+    assert.match(boot, /Always run pytest/);
+    assert.ok(!boot.includes('Temporary old note'), 'expired entries must not be injected');
+    assert.match(boot, /1 of 1 active entries injected; 1 expired/);
+
+    r = runCli(['memory', 'prune', 'api', '--wt-root', wtRoot]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /pruned 1 expired api entry/);
+    assert.ok(!fs.readFileSync(memFile, 'utf8').includes('Temporary old note'));
+    assert.ok(!/expired/.test(runCli(['memory', 'list', '--wt-root', wtRoot]).stdout));
+
+    // injection picks relevant entries when the memory is larger than the cap (12)
+    const many = ['- [2026-12-29] [pitfall] Always run pytest -q before reporting #testing #pytest'];
+    for (let i = 1; i <= 18; i++) many.push(`- [2026-12-01] [fact] unrelated note ${i} #misc`);
+    fs.writeFileSync(memFile, `${many.join('\n')}\n`);
+    lane.taskMeta = parseTask('Goal: fix pytest collection failure\nOwn: app.py, tests/**\nDone when: pytest -q\n');
+    lane.taskFile = null;
+    boot = bootstrapFor(team, lane);
+    assert.match(boot, /Always run pytest/);
+    assert.ok(!boot.includes('unrelated note 1 #misc'), 'unrelated old entries should be dropped by relevance');
+    assert.match(boot, /12 of 19 active entries injected/);
+
+    // accept --learn saves a lesson with type/tags and skips duplicates
+    const reportsDir = path.join(wtRoot, 'reports');
+    fs.mkdirSync(reportsDir, { recursive: true });
+    const reportFile = path.join(reportsDir, 'demo-api-1.md');
+    fs.writeFileSync(reportFile, '# demo-api-1\n\nRESULT: PASS\nUNVERIFIED: none\n\nSTATUS: done — ok\n');
+    fs.writeFileSync(memFile, `${many[0]}\n`);
+    lane = team.lanes.find((l) => l.lane === 'api');
+    lane.latestTask = 'demo-api-1';
+    lane.latestReport = reportFile;
+    lane.taskMeta = parseTask('Goal: note\nOwn: README.md\nDone when: node -e "process.exit(0)"\n');
+    lane.verdict = null;
+    fs.writeFileSync(teamFile, JSON.stringify(team, null, 2));
+
+    r = runCli(['accept', 'api', '--learn', 'Clear cache before migration', '--learn-type', 'pitfall', '--learn-tag', 'migration', '--wt-root', wtRoot]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /learned \(api\): .*\[pitfall\] Clear cache before migration #migration/);
+    assert.match(fs.readFileSync(memFile, 'utf8'), /\[pitfall\] Clear cache before migration #migration/);
+
+    r = runCli(['accept', 'api', '--learn', 'Clear cache before migration', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.match(out.verdict.learned, /duplicate of entry/);
+    assert.equal((fs.readFileSync(memFile, 'utf8').match(/Clear cache before migration/g) || []).length, 1);
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
+test('integration: gated workflow, max lanes and stats', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hcr-team-gated-'));
+  const repo = path.join(tmp, 'repo');
+  const wtRoot = path.join(tmp, 'teamroot');
+  fs.mkdirSync(repo, { recursive: true });
+  git(['init', '-b', 'main'], repo);
+  git(['config', 'user.email', 'test@example.com'], repo);
+  git(['config', 'user.name', 'Test User'], repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n');
+  git(['add', '.'], repo);
+  git(['commit', '-m', 'init'], repo);
+
+  try {
+    let r = runCli([
+      'up', '--name', 'Demo', '--repo', repo, '--lanes', 'api,ui,test,docs,ops',
+      '--max-lanes', '5', '--workflow', 'gated', '--wt-root', wtRoot, '--no-launch',
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /above the recommended 2-4/);
+    const teamFile = path.join(wtRoot, 'team.json');
+    let team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    assert.equal(team.workflow, 'gated');
+    assert.equal(team.maxLanes, 5);
+    assert.equal(team.lanes.length, 5);
+    const md = fs.readFileSync(path.join(wtRoot, 'TEAM.md'), 'utf8');
+    assert.match(md, /Workflow: \*\*gated\*\*/);
+    assert.match(md, /Max lanes: 5/);
+    assert.ok(!md.includes('{{'));
+
+    r = runCli(['stats', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 0, r.stderr);
+    const stats = JSON.parse(r.stdout);
+    assert.equal(stats.workflow, 'gated');
+    assert.equal(stats.maxLanes, 5);
+    assert.equal(stats.lanes.length, 5);
+
+    r = runCli(['approve', 'api', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /no pending proposal/);
+
+    // simulate a pending proposal (assign/approve need a live worker, so set state directly)
+    const taskFile = path.join(wtRoot, 'tasks', 'demo-api-1.md');
+    fs.writeFileSync(taskFile, '[from:lead] TASK demo-api-1\nGoal: x\nOwn: README.md\n');
+    const proposalFile = path.join(wtRoot, 'proposals', 'demo-api-1.md');
+    fs.mkdirSync(path.join(wtRoot, 'proposals'), { recursive: true });
+    const lane = team.lanes.find((l) => l.lane === 'api');
+    lane.stage = 'proposal';
+    lane.latestTask = 'demo-api-1';
+    lane.taskFile = taskFile;
+    lane.taskMeta = parseTask('Goal: x\nOwn: README.md\n');
+    lane.proposalFile = proposalFile;
+    lane.latestReport = path.join(wtRoot, 'reports', 'demo-api-1.md');
+    fs.writeFileSync(teamFile, JSON.stringify(team, null, 2));
+
+    r = runCli(['status', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).lanes.find((l) => l.lane === 'api').stage, 'proposal');
+
+    // pending proposal blocks a new assign before anything is archived
+    r = runCli(['assign', 'api', path.join(tmp, 'nope.md'), '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /pending proposal/);
+
+    r = runCli(['approve', 'api', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /proposal not written yet/);
+    fs.writeFileSync(proposalFile, '# Proposal\n- approach\n');
+    r = runCli(['approve', 'api', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /not live/);
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
+test('integration: auditor gate for hard-to-undo tasks and read-only verify', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hcr-team-audit-'));
+  const repo = path.join(tmp, 'repo');
+  const wtRoot = path.join(tmp, 'teamroot');
+  fs.mkdirSync(repo, { recursive: true });
+  git(['init', '-b', 'main'], repo);
+  git(['config', 'user.email', 'test@example.com'], repo);
+  git(['config', 'user.name', 'Test User'], repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n');
+  git(['add', '.'], repo);
+  git(['commit', '-m', 'init'], repo);
+
+  try {
+    let r = runCli(['up', '--name', 'Demo', '--repo', repo, '--lanes', 'api,aud:auditor', '--wt-root', wtRoot, '--no-launch']);
+    assert.equal(r.status, 0, r.stderr);
+    const teamFile = path.join(wtRoot, 'team.json');
+    const reportsDir = path.join(wtRoot, 'reports');
+    fs.mkdirSync(reportsDir, { recursive: true });
+    const apiReport = path.join(reportsDir, 'demo-api-1.md');
+    const audReport = path.join(reportsDir, 'demo-aud-1.md');
+    fs.writeFileSync(apiReport, '# demo-api-1\n\nRESULT: PASS\nUNVERIFIED: none\n\nSTATUS: done — ok\n');
+    fs.writeFileSync(audReport, '# demo-aud-1\n\nRESULT: PASS\nUNVERIFIED: none\n\nSTATUS: done — reviewed\n');
+
+    const team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    const api = team.lanes.find((l) => l.lane === 'api');
+    const aud = team.lanes.find((l) => l.lane === 'aud');
+    assert.equal(aud.role, 'auditor');
+    api.latestTask = 'demo-api-1';
+    api.latestReport = apiReport;
+    api.taskMeta = {
+      ...parseTask('Goal: drop legacy export\nDecision level: hard-to-undo\nUser confirmation: yes — chat\nOwn: README.md\nDone when: node -e "process.exit(0)"\n'),
+      requiresAudit: true,
+    };
+    aud.latestTask = 'demo-aud-1';
+    aud.latestReport = audReport;
+    aud.taskMeta = parseTask('Goal: audit demo-api-1\nAudit of: demo-api-1\n');
+    fs.writeFileSync(teamFile, JSON.stringify(team, null, 2));
+    fs.appendFileSync(path.join(api.worktree, 'README.md'), '\nlegacy export dropped\n');
+
+    // target passes verify/report but is blocked by the missing audit
+    r = runCli(['accept', 'api', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /needs an independent auditor pass/);
+
+    // auditor report needs an AUDIT line
+    r = runCli(['accept', 'aud', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /AUDIT: PASS/);
+
+    // auditor lanes are read-only unless Own lists files
+    fs.writeFileSync(audReport, '# demo-aud-1\n\nAUDIT: PASS\nRESULT: PASS\nUNVERIFIED: none\n\nSTATUS: done — reviewed\n');
+    fs.writeFileSync(path.join(aud.worktree, 'sneaky.txt'), 'auditor must not edit\n');
+    r = runCli(['accept', 'aud', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /verify failed/);
+    assert.match(r.stderr, /read-only auditor lane changed files: sneaky\.txt/);
+    fs.rmSync(path.join(aud.worktree, 'sneaky.txt'));
+
+    r = runCli(['accept', 'aud', '--audit-of', 'demo-api-1', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 0, r.stderr);
+    let out = JSON.parse(r.stdout);
+    assert.equal(out.verdict.result, 'pass');
+    assert.equal(out.audit.verdict, 'pass');
+    assert.equal(out.audit.auditor, 'aud');
+
+    // now the hard-to-undo target can be accepted, with audit and evidence saved
+    r = runCli(['accept', 'api', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 0, r.stderr);
+    out = JSON.parse(r.stdout);
+    assert.equal(out.verdict.result, 'pass');
+    assert.equal(out.verdict.evidence.ok, true);
+    const saved = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    assert.equal(saved.audits['demo-api-1'].verdict, 'pass');
   } finally {
     try {
       fs.rmSync(tmp, { recursive: true, force: true });

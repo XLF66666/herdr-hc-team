@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.5.0 — 2026-12-29
+
+Compatibility and observability release: AtomCode status hooks, status fallbacks, backend adapter,
+configurable lane limits, and lightweight stats.
+
+- **Backend adapter**: all terminal I/O (`list`, `launch`, `send`, `label`, `wait`, `kill`) goes
+  through one `backend` object (currently `herdr`). `HC_TEAM_BACKEND` selects it; any value other
+  than `herdr` exits with a clear usage error.
+- **AtomCode OSC 7501 hooks (Windows)**: `hooks install atomcode [--data-dir D]` writes
+  `herdr-osc7501.cs`, compiles `herdr-osc7501.exe` with the built-in .NET Framework `csc.exe`,
+  and merges 5 hooks (SessionStart/UserPromptSubmit/Stop/StopFailure/SessionEnd) into
+  `hooks.json` while preserving existing hooks and writing a `.bak` backup. Data dir resolution:
+  `--data-dir` > `ATOMCODE_HOME` > `~/.atomcode/data` or `%APPDATA%` dir containing `hooks.json`
+  > `D:\AtomCode\data` > default. `hooks status atomcode` checks the exe and all 5 hook entries
+  (exit 1 when anything is missing).
+- **Unknown-state guidance**: `status` and `brief` now explain `unknown` (agent has no OSC 7501
+  reporting), suggest `hc read <terminal> --lines 40`, and for AtomCode suggest
+  `hooks install atomcode`; `brief` treats `unknown` as an attention item.
+- **Configurable lane limit**: `up --max-lanes N` (1..8, default 4, stored in `team.maxLanes`);
+  lane count above 4 prints a warning; exceeding the limit hints `--max-lanes 5..8`.
+- **`stats [--json]`**: per-lane tasks/reports/verdict/active/expired memory plus totals,
+  workflow, max lanes, and audit pass counts.
+- `recover` also recreates `proposals/`; `info` shows backend, workflow, maxLanes, audits and
+  per-lane stage/proposalFile.
+- Tests: added `parseMemoryLine` / `buildAtomCodeHooks` / `hooks status` coverage and integration
+  tests for atomcode hook generation, `status` unknown hints, 5-lane warning/`--max-lanes`,
+  `stats`, gated workflow and audit gates; suite now 17 tests.
+
+## 0.4.0 — 2026-12-29
+
+Workflow and memory depth release: typed memory, independent auditing, gated proposals.
+
+- **Memory v2**: typed entries `- [YYYY-MM-DD] [type] text #tag @expires=YYYY-MM-DD`
+  (`type` = `pref`/`fact`/`pitfall`/`decision`, with Chinese aliases accepted on input; untyped
+  old entries read as `fact`). `remember` accepts `--type`, `--tag` (up to 5), `--ttl-days`
+  (1..3650); duplicates (punctuation-insensitive) and credentials are refused. Expired entries
+  are ignored; when more than 12 active entries exist, injection picks the most relevant
+  (task/lane words, tags, `pref`/`decision` weight) and keeps original order. `memory show`,
+  `list`, `forget`, `prune` updated.
+- **`accept --learn "..." [--learn-type] [--learn-tag] [--learn-days]`**: on a pass, saves a
+  typed lesson (duplicate entries are skipped and noted in the verdict as `learned`).
+- **`auditor` role**: new `templates/roles/auditor.md`; read-only roles `reviewer`, `analyst`,
+  `auditor` reject any worktree change when the task has no `Own`. Auditor report needs
+  `AUDIT: PASS`; task carries `Audit of: <task-id>` or lead passes `--audit-of <task-id>`.
+  Accepted auditor passes record `team.audits[taskId]`.
+- **Hard-to-undo audit gate**: `assign` marks `Decision level: hard-to-undo` tasks
+  `requiresAudit` and appends audit instructions; `accept` pass on such a task is refused until
+  a passing audit exists (auditor accept with `AUDIT: PASS`, `--force` bypass recorded).
+- **Gated workflow**: `up --workflow light|gated` (stored in `team.workflow`, shown in TEAM.md);
+  in gated mode `assign` sends a PROPOSAL ONLY prompt, the worker writes
+  `proposals/<task-id>.md` and reports `proposal ready`; `approve <lane> [--note]` validates the
+  proposal and worker state, archives the proposal report as `<id>-proposal.md`, sends
+  `APPROVED` with the archived task path, and switches the lane to stage `implement`. Pending
+  proposals block further `assign`. `status`/`brief`/`collect` show the stage and `brief` prompts
+  `approve` instead of `accept`.
+- Templates updated (TEAM.md, task template, roles); tests added for memory v2, gated workflow,
+  auditor role and audit gates; suite now 17 tests.
+
 ## 0.3.0 — 2026-12-29
 
 Trust and stability release: workspace verification, capability probing, and safe rule edits.

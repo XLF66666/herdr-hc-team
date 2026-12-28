@@ -1,11 +1,12 @@
 # herdr-hc-team
 
 A native multi-agent **team skill for the new Herdr desktop app (`herdr-app`) + herdr-core (`hc`)**.
-One lead orchestrator, 2–4 role-tagged workers (`implementer` / `reviewer` / `tester` / `analyst`) —
-each in its own git worktree and its own Herdr tab — with a tiny task protocol, persistent
-per-worker memory, verdict-based acceptance with automatic `verify` (Own scope + rerun `Done when`),
-a heavy-job lock, a `brief` attention summary, a capability-probing `doctor`, safe `TEAM.md`
-handling (`TEAM.user.md`), and one-command recovery. Inspired by
+One lead orchestrator, 2–4 role-tagged workers (`implementer` / `reviewer` / `tester` / `analyst` /
+`auditor`; configurable up to 8) — each in its own git worktree and its own Herdr tab — with a tiny
+task protocol, typed persistent per-worker memory, optional gated workflow (proposal → approve),
+verdict-based acceptance with automatic `verify`, an independent audit gate for hard-to-undo
+tasks, a capability-probing `doctor`, AtomCode OSC 7501 hook installer, a heavy-job lock, a `brief`
+attention summary, and one-command recovery. Inspired by
 [singlebase-us/crew](https://github.com/singlebase-us/crew)'s
 long-lived employees, but zero-dependency and native to `herdr-app + hc`.
 
@@ -19,14 +20,19 @@ with only Node.js 18+, git, and `hc`.
 ## 中文简介
 
 专为**新版 Herdr 桌面版（herdr-app）+ herdr-core（hc）**写的多 agent 团队 skill：
-1 个主控（lead）+ 2~4 个带角色的 worker（implementer / reviewer / tester / analyst），
-每个 worker 一个独立 git worktree、一个独立 Herdr 标签页；
-5 行任务书 + 一行式 `RESULT:` / `UNVERIFIED:` / `STATUS:` 回报；主控按 git diff 和测试命令验收，
-并用 `verify` / `accept` 自动核验（改了 Own 以外的文件或 Done when 命令失败会拒绝 pass，
-结论里记录 commit、改动文件、命令退出码）；`doctor` 探测 hc / herdr-app 版本与 JSON 能力；
-支持**长期员工记忆**（`remember` / `memory`，启动时自动注入，自动拒绝密钥凭据）；
-`brief` 一屏列出所有需处理项；自带重任务锁；worker 掉线后 `recover` / `revive` 原地拉起；
-不依赖旧 `herdr` CLI / bash / jq / Python，Windows、macOS、Linux 通用。
+1 个主控（lead）+ 2~4 个带角色的 worker（implementer / reviewer / tester / analyst / auditor，
+可用 `--max-lanes` 放宽到 8），每个 worker 一个独立 git worktree、一个独立 Herdr 标签页；
+5 行任务书 + 一行式 `RESULT:` / `UNVERIFIED:` / `STATUS:` 回报；主控按 git diff 和测试命令验收；
+`verify` / `accept` 自动核验（改了 Own 以外的文件或 Done when 命令失败会拒绝 pass，结论记录
+commit、改动文件、命令退出码）；`doctor` 探测 hc / herdr-app 版本与 JSON 能力；
+可选 **gated 工作流**（先写 proposal，`approve` 后才允许改代码）；
+**hard-to-undo 任务必须经过独立 auditor 角色审计**（报告 `AUDIT: PASS`）；
+**长期记忆 v2**（`pref / fact / pitfall / decision` 分类、tag、TTL 过期、去重、按任务相关性注入，
+`accept --learn` 由 lead 审核后写入）；`remember` / `memory` 管理，自动拒绝密钥凭据；
+`brief` 一屏列出所有需处理项；**AtomCode 状态钩子一键安装** `hooks install atomcode`（Windows
+OSC 7501，解决状态 unknown）；后端 I/O 收在一层适配器（当前 herdr）；自带重任务锁；
+worker 掉线后 `recover` / `revive` 原地拉起；不依赖旧 `herdr` CLI / bash / jq / Python，
+Windows、macOS、Linux 通用。
 
 ```powershell
 git clone git@gitee.com:xie-linfeng-666/herdr-hc-team.git E:\herdr-hc-team
@@ -113,8 +119,9 @@ api,tests and give api this task: ..."*
   tasks/task-template.md      5-line task template
   tasks/<task-id>.md          each assigned task, archived
   reports/<task-id>.md        each worker's report (RESULT + UNVERIFIED + STATUS lines)
-  memory/lead.md              lead's long-term lessons
-  memory/<lane>.md            each worker's long-term memory (injected on launch/recover)
+  proposals/<task-id>.md      gated workflow proposals (written before any code edit)
+  memory/lead.md              lead's long-term memory
+  memory/<lane>.md            each worker's long-term memory (relevant entries injected on launch/recover)
   lock.json                   heavy-job lock (one build/test at a time)
   worktrees/<prefix>-<lane>/  git worktree on branch team/<prefix>-<lane>
 ```
@@ -157,19 +164,58 @@ with `STATUS: done` and `UNVERIFIED: none`. `--force` bypasses and is recorded a
 | `assign <lane> <file\|->` | Archive task and send `[from:lead] TASK ...`; refuses busy workers. |
 | `send <lane> <msg>` | Guarded follow-up message. |
 | `collect [lane...]` | Per-lane live state + latest report `STATUS:`/`RESULT:`/`UNVERIFIED:` lines (`--full`, `--json`). |
-| `brief [--json]` | Attention-first summary: blocked/error/offline, reports awaiting accept, `issues` verdicts, lock. |
+| `brief [--json]` | Attention-first summary: offline/blocked/error/unknown, proposals ready for `approve`, reports awaiting accept, `issues` verdicts, lock. |
 | `verify <lane> [--json] [--timeout S]` | Recheck worktree: changed files vs `Own`, rerun `Done when`; exit 1 on failure. |
-| `accept <lane> [--issues\|--blocked] [--note "..."] [--timeout S]` | Record verdict on `team.verdict` label; pass requires a clean report **and** verify OK, and stores evidence. |
-| `remember <lane\|lead> "..."` | Save a long-term lesson to `memory/<owner>.md` (refuses secrets, capped). |
-| `memory show\|list\|forget ...` | Inspect or retire long-term memory entries. |
+| `accept <lane> [--issues\|--blocked] [--note "..."] [--learn "lesson"] [--audit-of <task>] [--timeout S]` | Record verdict on `team.verdict` label; pass requires a clean report and verify OK (plus `AUDIT: PASS` and `--audit-of` for auditor lanes, and an existing pass audit for hard-to-undo tasks), and stores evidence. |
+| `approve <lane> [--note "..."]` | Gated workflow: approve `proposals/<task-id>.md`, archive its report as `<id>-proposal.md`, send `[from:lead] APPROVED <task-id>`. |
+| `remember <lane\|lead> "..." [--type pref\|fact\|pitfall\|decision] [--tag t] [--ttl-days N]` | Save a typed lesson to `memory/<owner>.md` (refuses secrets, dedupes, capped). |
+| `memory show\|list\|forget\|prune` | Inspect, retire, or prune expired long-term memory entries. |
+| `hooks install\|status atomcode [--data-dir D]` | Windows: compile `herdr-osc7501.exe` and merge 5 OSC 7501 hooks into AtomCode's `hooks.json` (preserves other hooks, backs up); `status` checks them. |
+| `stats [--json]` | Per-lane activity summary: tasks, reports, verdict, active memory, audits, workflow, max lanes. |
 | `wait <lane>` | Wait on one worker through `hc wait` (no sleep/poll). Use `hc wait --children all` for hc-run children under the lead. |
 | `lock ...` | Shared heavy-job lock: `status`, `acquire`, `release`, `break`, `run`. |
 | `recover` (alias `revive`) | Relaunch dead workers in the same worktree and space; refreshes `TEAM.md`. |
 | `down` | Kill worker terminals (`--tabs` closes their tabs, `--space` closes the team space). |
 
-Useful options: `--wt-root`, `--base`, `--prefix`, `--agent`, `--ui app|hc|auto`,
-`--no-launch`, `--dry-run`, `--relaunch`, `--force-protocol`. Lane syntax `--lanes api,ui:reviewer,tests:tester`
-(default role `implementer`). Run `node scripts/team.mjs <cmd> --help`.
+Useful options: `--wt-root`, `--base`, `--prefix`, `--agent`, `--ui app|hc|auto`, `--workflow light|gated`,
+`--max-lanes N` (1..8, default 4; more than 4 prints a warning), `--no-launch`, `--dry-run`, `--relaunch`,
+`--force-protocol`. Lane syntax `--lanes api,ui:reviewer,tests:tester` (default role `implementer`,
+roles `implementer`, `reviewer`, `tester`, `analyst`, `auditor`). Run `node scripts/team.mjs <cmd> --help`.
+
+### Gated workflow and auditor
+
+- `up --workflow gated`: every `assign` sends a proposal-only prompt. The worker writes
+  `proposals/<task-id>.md` (approach, files, verification, risks) and reports `STATUS: done —
+  proposal ready`; `approve <lane>` checks the proposal exists, keeps the old report as
+  `<task-id>-proposal.md`, and sends `APPROVED` so the worker implements the archived task.
+- `auditor` lanes are read-only: `verify` rejects any worktree change when the task has no `Own`.
+  A `Decision level: hard-to-undo` task is audit-gated: the auditor lane's report must contain
+  `AUDIT: PASS`, the lead runs `accept <auditor> --audit-of <task-id>`, and only then can the
+  target lane be accepted as pass. `--force` bypasses and is recorded as forced.
+
+### Memory v2
+
+- Entries look like `- [2026-12-29] [pitfall] text #tag @expires=2027-01-28`; types are
+  `pref` (偏好), `fact` (事实), `pitfall` (踩坑), `decision` (决策). Old untyped entries are read
+  as `fact`. Duplicates (punctuation-insensitive) are refused; credentials are refused.
+- On launch/`recover`, only non-expired entries are considered; when there are more than 12,
+  entries matching the current task's tags/words plus `pref`/`decision` entries are injected.
+  `memory prune` drops expired entries; `accept --learn "..." [--learn-type ...] [--learn-tag ...]`
+  saves a lesson after a pass (duplicates are skipped).
+
+### AtomCode status hooks (Windows)
+
+`node scripts/team.mjs hooks install atomcode` writes `herdr-osc7501.cs/.exe` into the AtomCode data
+dir (`--data-dir`, else `ATOMCODE_HOME`, else detected), merges 5 OSC 7501 hooks into `hooks.json`
+(backing up the old file), and leaves other hooks untouched. Start a fresh AtomCode session after
+installing. `status` shows `unknown` when an agent has no OSC 7501 reporting; check the screen with
+`hc read <terminal> --lines 40` — `status`/`brief` print this hint automatically.
+
+### Backend adapter
+
+All terminal I/O (`list`, `launch`, `send`, `label`, `wait`, `kill`) goes through one backend
+object in `scripts/team.mjs` (currently `herdr`; `HC_TEAM_BACKEND` accepts only `herdr` today), so a
+future backend (e.g. tmux) only has to implement those six methods.
 
 Note: `TEAM.md` is regenerated on every `up` / `recover`. If you hand-edit it, the next run saves
 your version as `TEAM.user.md` (and workers are told to read both), so local rules are not lost.

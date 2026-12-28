@@ -41,3 +41,17 @@ Hard-to-undo example header:
 Decision level: hard-to-undo
 User confirmation: "yes, drop the legacy export endpoint" — chat 2026-12-28
 ```
+
+Hard-to-undo tasks are also audit-gated: an independent `auditor` lane reviews the result and
+writes `AUDIT: PASS`; the lead records it with `accept <auditor> --audit-of <task-id>` before
+accepting the target lane as pass.
+
+Auditor task header (reviewer/auditor lanes stay read-only — no `Own` files):
+
+```md
+Goal: independently audit <task-id>
+Audit of: <task-id>
+Plan:
+- Inspect the target worktree diff and task/report files; rerun its Done when command.
+Done when: <command you rerun to verify, or leave out to skip the check>
+```
