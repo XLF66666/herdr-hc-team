@@ -12,6 +12,10 @@ import {
   parseLaneSpecs,
   parseArgs,
   defaultWtRoot,
+  parseTask,
+  normalizeCheckCommand,
+  pathMatchesOwn,
+  bootstrapFor,
   UsageError,
 } from '../scripts/team.mjs';
 
@@ -270,6 +274,192 @@ test('integration: roles, memory, accept gate and brief', () => {
     r = runCli(['assign', 'api', hard, '--wt-root', wtRoot]);
     assert.equal(r.status, 2);
     assert.match(r.stderr, /User confirmation/i);
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
+test('parseTask extracts schema fields and normalizes the check command', () => {
+  const meta = parseTask(
+    'Goal: add request id\nDecision level: hard-to-undo\nUser confirmation: yes — chat\n' +
+      'Own: app/main.py, `tests/**` (branch: team/demo-api)\n' +
+      'Done when: `lock run --owner api -- pytest -q`\n'
+  );
+  assert.equal(meta.goal, 'add request id');
+  assert.equal(meta.decisionLevel, 'hard-to-undo');
+  assert.equal(meta.userConfirmation, 'yes — chat');
+  assert.deepEqual(meta.own, ['app/main.py', 'tests/**']);
+  assert.equal(meta.doneWhen, 'lock run --owner api -- pytest -q');
+  assert.equal(normalizeCheckCommand(meta.doneWhen), 'pytest -q');
+  assert.equal(
+    normalizeCheckCommand('node scripts/team.mjs lock run --owner api -- node -e "process.exit(0)"'),
+    'node -e "process.exit(0)"'
+  );
+  assert.equal(normalizeCheckCommand('<exact command or observable check>'), '');
+  const bullets = parseTask('Own:\n- a.py\n- b/c.py\nDecision level: reversible\nReport: x.md\n');
+  assert.deepEqual(bullets.own, ['a.py', 'b/c.py']);
+  assert.equal(bullets.decisionLevel, 'reversible');
+  assert.equal(bullets.doneWhen, null);
+});
+
+test('pathMatchesOwn handles exact files, directories and globs', () => {
+  assert.equal(pathMatchesOwn('app/main.py', ['app/main.py']), true);
+  assert.equal(pathMatchesOwn('app\\main.py', ['app/main.py']), true);
+  assert.equal(pathMatchesOwn('src/a/b.ts', ['src']), true);
+  assert.equal(pathMatchesOwn('src/a/b.ts', ['src/**']), true);
+  assert.equal(pathMatchesOwn('tests/a/b.js', ['tests/*.js']), false);
+  assert.equal(pathMatchesOwn('tests/b.js', ['tests/*.js']), true);
+  assert.equal(pathMatchesOwn('README.md', ['docs/']), false);
+});
+
+test('integration: TEAM.md local edits are backed up and read via TEAM.user.md', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hcr-team-md-'));
+  const repo = path.join(tmp, 'repo');
+  const wtRoot = path.join(tmp, 'teamroot');
+  fs.mkdirSync(repo, { recursive: true });
+  git(['init', '-b', 'main'], repo);
+  git(['config', 'user.email', 'test@example.com'], repo);
+  git(['config', 'user.name', 'Test User'], repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n');
+  git(['add', '.'], repo);
+  git(['commit', '-m', 'init'], repo);
+
+  try {
+    const args = ['up', '--name', 'Demo', '--repo', repo, '--lanes', 'api', '--wt-root', wtRoot, '--no-launch'];
+    let r = runCli(args);
+    assert.equal(r.status, 0, r.stderr);
+    const teamFile = path.join(wtRoot, 'team.json');
+    const mdFile = path.join(wtRoot, 'TEAM.md');
+    const userMd = path.join(wtRoot, 'TEAM.user.md');
+    let team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    assert.match(team.teamMdHash, /^[0-9a-f]{64}$/);
+    assert.ok(fs.readFileSync(mdFile, 'utf8').includes('herdr-hc-team:generated'));
+    assert.equal(fs.existsSync(userMd), false);
+
+    const localRule = '\nLOCAL RULE: always run lint before reporting.\n';
+    fs.appendFileSync(mdFile, localRule);
+    r = runCli(args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /preserved your version/i);
+    assert.ok(fs.existsSync(userMd));
+    assert.ok(fs.readFileSync(userMd, 'utf8').includes('LOCAL RULE: always run lint'));
+    const generated = fs.readFileSync(mdFile, 'utf8');
+    assert.ok(!generated.includes('LOCAL RULE'));
+    assert.ok(generated.includes('herdr-hc-team:generated'));
+    team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    assert.match(team.teamMdHash, /^[0-9a-f]{64}$/);
+    assert.ok(bootstrapFor(team, team.lanes[0]).includes('TEAM.user.md'));
+
+    // a second up without new edits keeps the backup and does not warn again
+    r = runCli(args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!/preserved your version/i.test(r.stdout));
+    assert.ok(fs.readFileSync(userMd, 'utf8').includes('LOCAL RULE: always run lint'));
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
+test('integration: verify checks Own scope and Done when, accept records evidence', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hcr-team-verify-'));
+  const repo = path.join(tmp, 'repo');
+  const wtRoot = path.join(tmp, 'teamroot');
+  fs.mkdirSync(repo, { recursive: true });
+  git(['init', '-b', 'main'], repo);
+  git(['config', 'user.email', 'test@example.com'], repo);
+  git(['config', 'user.name', 'Test User'], repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n');
+  git(['add', '.'], repo);
+  git(['commit', '-m', 'init'], repo);
+
+  try {
+    let r = runCli(['up', '--name', 'Demo', '--repo', repo, '--lanes', 'api', '--wt-root', wtRoot, '--no-launch']);
+    assert.equal(r.status, 0, r.stderr);
+    const teamFile = path.join(wtRoot, 'team.json');
+    const reportsDir = path.join(wtRoot, 'reports');
+    fs.mkdirSync(reportsDir, { recursive: true });
+    const reportFile = path.join(reportsDir, 'demo-api-1.md');
+    fs.writeFileSync(reportFile, '# demo-api-1\n\nRESULT: PASS\nUNVERIFIED: none\n\nSTATUS: done — ok\n');
+
+    const setTask = (text) => {
+      const team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+      const lane = team.lanes.find((l) => l.lane === 'api');
+      lane.latestTask = 'demo-api-1';
+      lane.latestReport = reportFile;
+      lane.taskMeta = parseTask(text);
+      lane.verdict = null;
+      fs.writeFileSync(teamFile, JSON.stringify(team, null, 2));
+      return lane;
+    };
+
+    // out-of-scope untracked file fails verify and blocks accept
+    setTask('Goal: edit readme\nOwn: README.md\nDone when: node -e "process.exit(0)"\n');
+    let lane = JSON.parse(fs.readFileSync(teamFile, 'utf8')).lanes.find((l) => l.lane === 'api');
+    fs.writeFileSync(path.join(lane.worktree, 'extra.txt'), 'oops\n');
+    r = runCli(['verify', 'api', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    let ev = JSON.parse(r.stdout);
+    assert.equal(ev.ok, false);
+    assert.equal(ev.scope.ok, false);
+    assert.deepEqual(ev.scope.outOfScope, ['extra.txt']);
+    assert.ok(ev.problems.some((p) => /outside Own/.test(p)));
+    r = runCli(['accept', 'api', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /verify failed/i);
+    assert.match(r.stderr, /outside Own/);
+    assert.equal(JSON.parse(fs.readFileSync(teamFile, 'utf8')).lanes.find((l) => l.lane === 'api').verdict, null);
+    fs.rmSync(path.join(lane.worktree, 'extra.txt'));
+
+    // failing Done when blocks pass accept; --force records the bypass
+    setTask('Goal: edit readme\nOwn: README.md\nDone when: node -e "process.exit(3)"\n');
+    r = runCli(['verify', 'api', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 1);
+    ev = JSON.parse(r.stdout);
+    assert.equal(ev.ok, false);
+    assert.equal(ev.check.ok, false);
+    assert.equal(ev.check.exitCode, 3);
+    assert.ok(ev.problems.some((p) => /Done when failed/.test(p)));
+    r = runCli(['accept', 'api', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /Done when failed/i);
+    r = runCli(['accept', 'api', '--wt-root', wtRoot, '--force', '--json']);
+    assert.equal(r.status, 0, r.stderr);
+    let out = JSON.parse(r.stdout);
+    assert.equal(out.verdict.forced, true);
+    assert.equal(out.verdict.evidence.ok, false);
+
+    // owned change + passing (lock-prefixed) Done when passes verify and accept records evidence
+    setTask('Goal: edit readme\nOwn: README.md\nDone when: lock run --owner api -- node -e "process.exit(0)"\n');
+    lane = JSON.parse(fs.readFileSync(teamFile, 'utf8')).lanes.find((l) => l.lane === 'api');
+    fs.appendFileSync(path.join(lane.worktree, 'README.md'), '\nchanged by worker\n');
+    r = runCli(['verify', 'api', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    ev = JSON.parse(r.stdout);
+    assert.equal(ev.ok, true);
+    assert.deepEqual(ev.changedFiles, ['README.md']);
+    assert.equal(ev.scope.ok, true);
+    assert.equal(ev.check.command, 'node -e "process.exit(0)"');
+    assert.equal(ev.check.ok, true);
+    assert.equal(ev.check.exitCode, 0);
+    assert.match(ev.commit, /^[0-9a-f]{40}$/);
+
+    r = runCli(['accept', 'api', '--wt-root', wtRoot, '--note', 'verified', '--json']);
+    assert.equal(r.status, 0, r.stderr);
+    out = JSON.parse(r.stdout);
+    assert.equal(out.verdict.result, 'pass');
+    assert.equal(out.verdict.forced, false);
+    assert.equal(out.verdict.evidence.ok, true);
+    assert.equal(out.verdict.evidence.check.ok, true);
+    assert.equal(out.verdict.evidence.check.exitCode, 0);
+    assert.deepEqual(out.verdict.evidence.scope.own, ['README.md']);
   } finally {
     try {
       fs.rmSync(tmp, { recursive: true, force: true });

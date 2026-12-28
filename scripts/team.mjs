@@ -5,17 +5,19 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const SKILL_DIR = path.resolve(path.dirname(SCRIPT), '..');
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const MAX_LANES = 4;
 export const ROLES = ['implementer', 'reviewer', 'tester', 'analyst'];
 const DEFAULT_ROLE = 'implementer';
 const MEMORY_MAX_ENTRIES = 25;
 const MEMORY_MAX_CHARS = 4000;
+const VERIFY_TIMEOUT_MS = 180000;
 const HC = process.env.HC_BIN || 'hc';
 const APP = process.env.HERDR_APP_BIN || 'herdr-app';
 const IS_WIN = process.platform === 'win32';
@@ -203,6 +205,7 @@ function teamPaths(wtRoot) {
     wtRoot: root,
     teamFile: path.join(root, 'team.json'),
     md: path.join(root, 'TEAM.md'),
+    userMd: path.join(root, 'TEAM.user.md'),
     queue: path.join(root, 'tasks', 'QUEUE.md'),
     tasksDir: path.join(root, 'tasks'),
     reportsDir: path.join(root, 'reports'),
@@ -424,12 +427,41 @@ function lockSummary(paths) {
 /* templates                                                           */
 /* ------------------------------------------------------------------ */
 
+function sha256(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 function renderTemplate(file, vars) {
   let s = fs.readFileSync(path.join(SKILL_DIR, 'templates', file), 'utf8');
   for (const [k, v] of Object.entries(vars)) {
     s = s.split(`{{${k}}}`).join(String(v));
   }
   return s;
+}
+
+/**
+ * Write the generated TEAM.md without losing local hand edits.
+ * If the file changed since we last generated it (hash mismatch or no generated marker),
+ * preserve the current content as TEAM.user.md; workers are told to read both files.
+ */
+function writeTeamMd(team, paths) {
+  const generated = `<!-- herdr-hc-team:generated v=${VERSION} -->\n${renderTemplate('TEAM.md', teamVars(team))}`;
+  let existing = null;
+  try {
+    existing = fs.readFileSync(paths.md, 'utf8');
+  } catch {
+    existing = null;
+  }
+  if (existing !== null) {
+    const looksGenerated = existing.includes('herdr-hc-team:generated');
+    const edited = team.teamMdHash ? sha256(existing) !== team.teamMdHash : !looksGenerated;
+    if (edited) {
+      fs.writeFileSync(paths.userMd, existing);
+      console.log(`TEAM.md was edited locally: preserved your version in ${paths.userMd} (workers read both).`);
+    }
+  }
+  fs.writeFileSync(paths.md, generated);
+  team.teamMdHash = sha256(generated);
 }
 
 function lanesTable(team) {
@@ -519,7 +551,7 @@ function workerLabels(team, lane) {
   return labels;
 }
 
-function bootstrapFor(team, lane, recovered = false) {
+export function bootstrapFor(team, lane, recovered = false) {
   const lines = [];
   if (recovered) {
     lines.push(`You are being recovered as worker "${lane.name}" (lane: ${lane.lane}, role: ${lane.role || DEFAULT_ROLE}) on team "${team.name}".`);
@@ -528,6 +560,10 @@ function bootstrapFor(team, lane, recovered = false) {
   }
   lines.push(`Your isolated git worktree: ${lane.worktree} (branch ${lane.branch}).`);
   lines.push(`First read ${path.join(team.wtRoot, 'TEAM.md')} and follow it exactly.`);
+  const userMd = path.join(team.wtRoot, 'TEAM.user.md');
+  if (fs.existsSync(userMd)) {
+    lines.push(`Also read ${userMd} (local additions kept from an edited TEAM.md) and follow it where it adds rules.`);
+  }
   lines.push('Do not start agents, do not edit outside your worktree, do not merge, do not push.');
   if (recovered) {
     lines.push('You were restarted: run "git status" in your worktree, read the latest task archive if one is listed below, and check the report file before continuing.');
@@ -704,7 +740,8 @@ Lead commands
   collect [lane...] [--full] [--json]
                                 live state + latest report STATUS lines
   accept <lane> [--issues|--blocked] [--note "..."]
-                                record verdict on the terminal (pass requires a PASS report, no UNVERIFIED items)
+                                record verdict on the terminal (pass reruns verify: scope + Done when)
+  verify <lane> [--json]        check worktree: changed files, Own scope, rerun Done when command
   remember <lane|lead> "..."    save a long-term lesson (secrets refused; capped per owner)
   memory show|list|forget ...   inspect/retire worker memory
   wait <lane> [--timeout S]     wait on one worker with hc wait
@@ -724,7 +761,7 @@ Options for up
   --no-launch                   prepare worktrees and files only
   --dry-run                     print the plan, change nothing
   --relaunch                    restart workers that are still alive
-  --force-protocol              accepted for compatibility (TEAM.md is regenerated on up)
+  --force-protocol      accepted for compatibility (TEAM.md is regenerated; local edits go to TEAM.user.md)
 
 Run "node team.mjs <command> --help" for per-command help.
 `;
@@ -749,7 +786,7 @@ Options:
   --no-launch       prepare only; launch later with run/recover
   --dry-run         print planned worktrees/files/launch, do not touch anything
   --relaunch        kill and restart workers that are still alive
-  --force-protocol  overwrite TEAM.md (existing worktrees and tasks are kept)
+  --force-protocol  accepted for compatibility (TEAM.md is regenerated; hand edits kept as TEAM.user.md)
 `;
 
 function cmdUp(argv) {
@@ -857,8 +894,9 @@ function cmdUp(argv) {
   if (!fs.existsSync(paths.queue)) fs.writeFileSync(paths.queue, renderTemplate('QUEUE.md', vars));
   const tplTarget = path.join(paths.tasksDir, 'task-template.md');
   fs.copyFileSync(path.join(SKILL_DIR, 'templates', 'task-template.md'), tplTarget);
-  // TEAM.md is generated: refresh it on every up so new lanes/roles/memory rules show up.
-  fs.writeFileSync(paths.md, renderTemplate('TEAM.md', vars));
+  // TEAM.md is generated: refresh it on every up, backing up local edits to TEAM.user.md.
+  writeTeamMd(team, paths);
+  saveTeam(team);
 
   const created = [];
   for (const lane of team.lanes) {
@@ -973,6 +1011,248 @@ function readStdin() {
   }
 }
 
+/**
+ * Extract the machine-checkable parts of a task file: Goal, Decision level,
+ * User confirmation, Own (comma/semicolon list or bullets) and Done when.
+ */
+export function parseTask(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const field = (name) => {
+    const re = new RegExp(`^\\s*${name}\\s*:\\s*(.*)$`, 'i');
+    const idx = lines.findIndex((l) => re.test(l));
+    if (idx === -1) return null;
+    const inline = lines[idx].match(re)[1].trim();
+    if (inline) return inline;
+    const items = [];
+    for (let i = idx + 1; i < lines.length; i++) {
+      const m = /^\s*[-*]\s+(.+)$/.exec(lines[i]);
+      if (!m) break;
+      items.push(m[1].trim());
+    }
+    return items.length ? items.join(', ') : '';
+  };
+  const unquote = (v) => (v === null ? null : v.replace(/^`+|`+$/g, '').trim());
+  const goal = unquote(field('Goal'));
+  const decisionRaw = field('Decision level');
+  const decisionLevel = decisionRaw
+    ? (/hard-to-undo/i.test(decisionRaw) ? 'hard-to-undo' : 'reversible')
+    : null;
+  const userConfirmation = unquote(field('User confirmation'));
+  const ownRaw = field('Own');
+  const own = [];
+  if (ownRaw) {
+    const cleaned = ownRaw
+      .replace(/`/g, '')
+      .replace(/\(branch\s*:[^)]*\)/gi, '')
+      .trim();
+    if (!/^(none|n\/a|-|无)?$/i.test(cleaned)) {
+      for (const part of cleaned.split(/[,;]/)) {
+        const p = part.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+        if (p && !own.includes(p)) own.push(p);
+      }
+    }
+  }
+  const doneWhenRaw = field('Done when');
+  const doneWhen = unquote(doneWhenRaw);
+  return { goal, decisionLevel, userConfirmation, own, doneWhen };
+}
+
+/** Turn "lock run --owner api -- pytest -q" into the command verify should rerun. */
+export function normalizeCheckCommand(raw) {
+  let s = String(raw ?? '').trim();
+  if (!s) return '';
+  s = s.replace(/^`+|`+$/g, '').trim();
+  if (/^<.*>$/.test(s)) return '';
+  s = s.replace(/^(?:node\s+)?["']?[^"'\s]*team\.mjs["']?\s+lock\s+run\s+--owner\s+\S+\s+--\s+/i, '');
+  s = s.replace(/^lock\s+run\s+--owner\s+\S+\s+--\s+/i, '');
+  return s.trim();
+}
+
+function globToRegExp(glob) {
+  let out = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*') {
+      if (glob[i + 1] === '*') {
+        i++;
+        if (glob[i + 1] === '/') {
+          i++;
+          out += '(?:.*/)?';
+        } else {
+          out += '.*';
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if (c === '?') {
+      out += '[^/]';
+    } else {
+      out += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`^${out}$`);
+}
+
+export function pathMatchesOwn(file, patterns) {
+  const f = String(file).replace(/\\/g, '/').replace(/^\.\//, '');
+  for (const raw of patterns || []) {
+    const p = String(raw).trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!p) continue;
+    if (p === '.' || p === '**' || p === '*') return true;
+    if (/[*?[]/.test(p)) {
+      if (globToRegExp(p).test(f)) return true;
+    } else if (f === p || f.startsWith(`${p}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function worktreeFiles(wt) {
+  const r = gitMaybe(['-C', wt, 'status', '--porcelain=v1', '-uall']);
+  if (!r.ok) return { ok: false, files: [], error: redact(r.stderr || r.stdout) };
+  const files = [];
+  for (const line of r.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let rest = line.slice(3);
+    const arrow = rest.lastIndexOf(' -> ');
+    if (arrow > -1) rest = rest.slice(arrow + 4);
+    if (rest.startsWith('"') && rest.endsWith('"')) rest = rest.slice(1, -1);
+    files.push(rest.replace(/\\/g, '/'));
+  }
+  return { ok: true, files: [...new Set(files)].sort() };
+}
+
+/**
+ * Workspace evidence for a lane: changed files vs Own scope, and a fresh run of the
+ * task's "Done when" command inside the worker's worktree. Does not mutate state.
+ */
+function verifyLane(team, lane, opts = {}) {
+  const meta = lane.taskMeta || null;
+  const evidence = {
+    lane: lane.lane,
+    task: lane.latestTask || null,
+    at: new Date().toISOString(),
+    ok: true,
+    worker: lane.name,
+    worktree: lane.worktree,
+    commit: null,
+    changedFiles: [],
+    diffStat: '',
+    scope: null,
+    check: null,
+    report: null,
+    forced: !!opts.force,
+    problems: [],
+    notes: [],
+  };
+  const rep = readReportVerdict(lane.latestReport);
+  evidence.report = {
+    file: lane.latestReport || null,
+    exists: !!rep.exists,
+    status: rep.status || null,
+    unverified: rep.exists ? rep.unverifiedVal : null,
+    unverifiedOk: !!rep.unverifiedOk,
+  };
+  if (!fs.existsSync(lane.worktree)) {
+    evidence.problems.push(`worktree missing: ${lane.worktree}`);
+    evidence.ok = false;
+    return evidence;
+  }
+  const head = gitMaybe(['-C', lane.worktree, 'rev-parse', 'HEAD']);
+  if (head.ok) evidence.commit = head.stdout.trim();
+
+  const wf = worktreeFiles(lane.worktree);
+  if (!wf.ok) evidence.problems.push(`git status failed in ${lane.worktree}: ${wf.error}`);
+  else evidence.changedFiles = wf.files;
+  const ds = gitMaybe(['-C', lane.worktree, 'diff', '--stat', 'HEAD']);
+  evidence.diffStat = ds.ok ? ds.stdout.trim() : '';
+
+  if (!meta) {
+    evidence.notes.push('no task metadata (assigned before v0.3) — Own scope and Done when check skipped');
+  } else {
+    if (meta.own && meta.own.length) {
+      const outOfScope = evidence.changedFiles.filter((f) => !pathMatchesOwn(f, meta.own));
+      evidence.scope = { own: meta.own, outOfScope, ok: outOfScope.length === 0 };
+      if (outOfScope.length) evidence.problems.push(`changes outside Own: ${outOfScope.join(', ')}`);
+    } else {
+      evidence.notes.push('task has no Own list — scope check skipped');
+    }
+    const cmd = normalizeCheckCommand(meta.doneWhen);
+    if (!cmd) {
+      evidence.notes.push('task has no runnable Done when command — check skipped');
+    } else {
+      const timeoutMs = opts.timeoutSec ? Number(opts.timeoutSec) * 1000 : VERIFY_TIMEOUT_MS;
+      const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : VERIFY_TIMEOUT_MS;
+      const r = spawnSync(cmd, {
+        cwd: lane.worktree,
+        shell: true,
+        encoding: 'utf8',
+        timeout,
+        windowsHide: true,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const out = `${r.stdout || ''}${r.stderr || ''}`.trim();
+      const exitCode = r.error ? (r.error.code === 'ETIMEDOUT' ? 124 : 127) : r.status ?? 1;
+      const ok = !r.error && r.status === 0;
+      evidence.check = {
+        command: cmd,
+        exitCode,
+        ok,
+        timedOut: !!(r.error && r.error.code === 'ETIMEDOUT'),
+        outputTail: out.slice(-800),
+      };
+      if (!ok) {
+        evidence.problems.push(
+          r.error && r.error.code === 'ETIMEDOUT'
+            ? `Done when timed out after ${Math.round(timeout / 1000)}s: ${cmd}`
+            : `Done when failed (exit ${exitCode}): ${cmd}`
+        );
+      }
+    }
+  }
+  evidence.ok = evidence.problems.length === 0;
+  return evidence;
+}
+
+function printVerify(ev) {
+  console.log(`verify ${ev.lane}${ev.task ? ` (${ev.task})` : ''} — ${ev.ok ? 'OK' : 'FAILED'}`);
+  if (ev.commit) console.log(`commit: ${ev.commit}`);
+  console.log(`changed files (${ev.changedFiles.length}): ${ev.changedFiles.join(', ') || '(none)'}`);
+  if (ev.scope) {
+    console.log(
+      `scope: ${ev.scope.ok ? 'ok' : 'OUT OF SCOPE'} (Own: ${ev.scope.own.join(', ')})` +
+        (ev.scope.outOfScope.length ? ` — outside: ${ev.scope.outOfScope.join(', ')}` : '')
+    );
+  } else {
+    console.log('scope: skipped');
+  }
+  if (ev.check) {
+    console.log(`check: ${ev.check.ok ? 'PASS' : 'FAIL'} (exit ${ev.check.exitCode}) — ${ev.check.command}`);
+    if (!ev.check.ok && ev.check.outputTail) console.log(`output tail:\n${ev.check.outputTail}`);
+  } else {
+    console.log('check: skipped');
+  }
+  for (const n of ev.notes) console.log(`note: ${n}`);
+  for (const p of ev.problems) console.log(`problem: ${p}`);
+}
+
+function cmdVerify(argv) {
+  const { opts, positional } = parseArgs(argv, { values: ['wt-root', 'timeout'], bools: ['json'] });
+  if (opts.help) {
+    console.log('Usage: node team.mjs verify <lane> [--wt-root <dir>] [--timeout 180] [--json]');
+    return;
+  }
+  const laneName = positional[0];
+  if (!laneName) throw new UsageError('usage: verify <lane> [--timeout 180] [--json]');
+  const team = loadTeam(opts.wtRoot || findTeamRoot(process.cwd()));
+  const lane = laneByName(team, laneName);
+  const ev = verifyLane(team, lane, { timeoutSec: opts.timeout });
+  if (opts.json) console.log(JSON.stringify(ev, null, 2));
+  else printVerify(ev);
+  if (!ev.ok) process.exitCode = 1;
+}
+
 function cmdAssign(argv) {
   const { opts, positional } = parseArgs(argv, {
     values: ['wt-root'],
@@ -996,6 +1276,7 @@ function cmdAssign(argv) {
       'hard-to-undo task needs a line like "User confirmation: <quote + when>" in the task file — ask the user first, then record their answer'
     );
   }
+  const taskMeta = parseTask(body);
   const id = nextTask(team, laneName);
   const reportPath = path.join(paths.reportsDir, `${id}.md`);
   if (!/^\[from:lead\]/m.test(body)) body = `[from:lead] TASK ${id}\n${body}`;
@@ -1006,7 +1287,8 @@ function cmdAssign(argv) {
   if (!/STATUS\s*:/i.test(body)) {
     body += '\nEnd your report and final reply with one line: STATUS: done|blocked|failed — <one short reason>';
   }
-  fs.writeFileSync(path.join(paths.tasksDir, `${id}.md`), body + '\n');
+  const taskFile = path.join(paths.tasksDir, `${id}.md`);
+  fs.writeFileSync(taskFile, body + '\n');
   fs.mkdirSync(paths.reportsDir, { recursive: true });
 
   const map = liveMap();
@@ -1034,12 +1316,16 @@ function cmdAssign(argv) {
   lane.terminal = live.address;
   lane.latestTask = id;
   lane.latestReport = reportPath;
+  lane.taskFile = taskFile;
+  lane.taskMeta = taskMeta;
   lane.verdict = null;
   hc(['label', live.address, `team.task=${id}`, 'team.verdict='], { timeout: 15000 });
   saveTeam(team);
   console.log(`assigned ${id} to ${lane.lane} (${live.address})${sendInfo}`);
-  console.log(`task:   ${path.join(paths.tasksDir, `${id}.md`)}`);
+  console.log(`task:   ${taskFile}`);
   console.log(`report: ${reportPath}`);
+  if (taskMeta.own.length) console.log(`scope:  ${taskMeta.own.join(', ')}`);
+  if (normalizeCheckCommand(taskMeta.doneWhen)) console.log(`check:  ${normalizeCheckCommand(taskMeta.doneWhen)}`);
 }
 
 function readReportVerdict(reportFile) {
@@ -1056,16 +1342,18 @@ function readReportVerdict(reportFile) {
 
 function cmdAccept(argv) {
   const { opts, positional } = parseArgs(argv, {
-    values: ['wt-root', 'note'],
+    values: ['wt-root', 'note', 'timeout'],
     bools: ['issues', 'blocked', 'force', 'json'],
   });
   if (opts.help) {
-    console.log(`Usage: node team.mjs accept <lane> [--issues | --blocked] [--note "..."] [--force] [--json]
+    console.log(`Usage: node team.mjs accept <lane> [--issues | --blocked] [--note "..."] [--timeout 180] [--force] [--json]
 
-  default      accept a PASS report (requires reports/<task>.md with STATUS: done and no UNVERIFIED items)
+  default      accept a PASS report: requires reports/<task>.md with STATUS: done and no UNVERIFIED
+               items, then reruns verify (Own scope check + Done when command) in the worktree
   --issues     record that the report has problems (send the gaps back to the worker)
   --blocked    record that the lane is blocked on a decision/credential
-  --force      bypass the report / UNVERIFIED checks (use only after checking the worktree yourself)`);
+  --timeout S  timeout for the Done when command (default 180s)
+  --force      bypass report / verify failures (recorded as forced in the verdict; check the worktree yourself)`);
     return;
   }
   const laneName = positional[0];
@@ -1076,8 +1364,9 @@ function cmdAccept(argv) {
   const taskId = lane.latestTask || null;
   const reportFile = lane.latestReport || null;
   const info = readReportVerdict(reportFile);
+  let evidence = null;
   if (result === 'pass') {
-    if (!info.exists) {
+    if (!info.exists && !opts.force) {
       throw new UsageError(
         `no report file to accept for ${lane.lane}${reportFile ? `: ${reportFile}` : ' (no task assigned yet)'} — use --issues/--blocked or assign a task first`
       );
@@ -1095,6 +1384,13 @@ function cmdAccept(argv) {
         );
       }
     }
+    evidence = verifyLane(team, lane, { timeoutSec: opts.timeout, force: !!opts.force });
+    if (!evidence.ok && !opts.force) {
+      throw new UsageError(
+        `verify failed for ${lane.lane}:\n- ${evidence.problems.join('\n- ')}\n` +
+          `Run "verify ${lane.lane}" to see details. Fix the work with send, accept as --issues, or use --force only after checking the worktree yourself.`
+      );
+    }
   }
   lane.verdict = {
     result,
@@ -1102,6 +1398,7 @@ function cmdAccept(argv) {
     at: new Date().toISOString(),
     note: opts.note || null,
     forced: !!opts.force,
+    evidence,
   };
   const map = liveMap();
   const live = laneLive(team, lane, map);
@@ -1114,7 +1411,19 @@ function cmdAccept(argv) {
     return;
   }
   console.log(`accepted ${lane.lane}: ${result}${taskId ? ` (${taskId})` : ''}${opts.note ? ` — ${opts.note}` : ''}`);
+  if (evidence) {
+    console.log(verifySummaryLine(evidence) + (opts.force && !evidence.ok ? ' (FORCED — problems bypassed)' : ''));
+    for (const p of evidence.problems) console.log(`  problem: ${p}`);
+  }
   if (result === 'issues') console.log(`next: node team.mjs send ${lane.lane} "specific gaps..."`);
+}
+
+function verifySummaryLine(ev) {
+  const parts = [`verify: ${ev.ok ? 'OK' : 'FAILED'}`];
+  parts.push(`${ev.changedFiles.length} changed file(s)`);
+  if (ev.scope) parts.push(ev.scope.ok ? 'scope ok' : `out of scope: ${ev.scope.outOfScope.join(', ')}`);
+  if (ev.check) parts.push(`check ${ev.check.ok ? 'PASS' : 'FAIL'} exit ${ev.check.exitCode}`);
+  return parts.join(', ');
 }
 
 function cmdRemember(argv) {
@@ -1333,7 +1642,8 @@ function cmdRecover(argv) {
   fs.mkdirSync(paths.tasksDir, { recursive: true });
   fs.mkdirSync(paths.reportsDir, { recursive: true });
   fs.mkdirSync(paths.memoryDir, { recursive: true });
-  fs.writeFileSync(paths.md, renderTemplate('TEAM.md', teamVars(team)));
+  writeTeamMd(team, paths);
+  saveTeam(team);
   for (const lane of team.lanes) {
     const r = ensureWorktree(team, lane, team.base);
     if (r.created) console.log(`recreated missing worktree ${lane.worktree}`);
@@ -1539,10 +1849,57 @@ function cmdInfo(argv) {
   );
 }
 
+function appVersion() {
+  for (const args of [['--version'], ['version']]) {
+    const r = exec(APP, args, { timeout: 8000 });
+    if (r.ok) {
+      const line = (r.stdout || r.stderr).trim().split(/\r?\n/)[0];
+      if (line) return line;
+    }
+  }
+  return null;
+}
+
+function probeHc() {
+  const ver = hc(['--version'], { timeout: 8000 });
+  const version = ver.ok ? (ver.stdout || ver.stderr).trim().split(/\r?\n/)[0] : null;
+  let lsOk = false;
+  let lsDetail = '';
+  const ls = hc(['ls', '--json'], { timeout: 15000 });
+  if (!ls.ok) {
+    lsDetail = `hc ls --json failed: ${redact(ls.stderr || ls.stdout).split(/\r?\n/)[0] || `exit ${ls.status}`} (is herdr-core running?)`;
+  } else {
+    try {
+      const j = JSON.parse(ls.stdout);
+      if (j && Array.isArray(j.terminals)) {
+        const bad = j.terminals.find((t) => !t || typeof t.address !== 'string' || typeof t.state !== 'string');
+        if (bad) {
+          lsDetail = 'hc ls --json terminals are missing address/state fields';
+        } else {
+          lsOk = true;
+          lsDetail = `${j.terminals.length} live terminal(s), JSON shape ok`;
+        }
+      } else {
+        lsDetail = 'hc ls --json has no "terminals" array';
+      }
+    } catch {
+      lsDetail = 'hc ls --json returned non-JSON output';
+    }
+  }
+  const help = hc(['--help'], { timeout: 8000 });
+  const helpText = `${help.stdout || ''}${help.stderr || ''}`;
+  const missingSubs = ['wait', 'send', 'label'].filter((s) => !new RegExp(`(^|\\s)${s}\\b`, 'm').test(helpText));
+  const helpOk = help.ok && missingSubs.length === 0;
+  return { version, verOk: ver.ok, lsOk, lsDetail, helpOk, missingSubs };
+}
+
 function cmdDoctor(argv) {
   const { opts, positional } = parseArgs(argv, { bools: ['help'] });
   if (opts.help) {
-    console.log('Usage: node team.mjs doctor [repo]');
+    console.log(`Usage: node team.mjs doctor [repo]
+
+Checks node, git, hc, herdr-app and repo readiness. Also probes hc/herdr-app versions and the
+JSON/flag capabilities team.mjs depends on, with an actionable hint when something is off.`);
     return;
   }
   const checks = [];
@@ -1553,13 +1910,51 @@ function cmdDoctor(argv) {
   checks.push(['git', g.ok, g.ok ? g.stdout.trim() : 'missing', true]);
 
   const h = exec(HC, ['--version'], { timeout: 8000 });
-  checks.push(['hc (herdr-core)', h.ok, h.ok ? (h.stdout || h.stderr).trim().split(/\r?\n/)[0] : 'missing (set HC_BIN)', true]);
+  checks.push([
+    'hc (herdr-core)',
+    h.ok,
+    h.ok ? (h.stdout || h.stderr).trim().split(/\r?\n/)[0] : 'missing (install herdr-core or set HC_BIN)',
+    true,
+  ]);
+  if (h.ok) {
+    const p = probeHc();
+    const capsOk = p.lsOk && p.helpOk;
+    let detail;
+    if (capsOk) {
+      detail = `${p.version || 'hc'}; ${p.lsDetail}; supports wait/send/label`;
+    } else {
+      const bad = [];
+      if (!p.lsOk) bad.push(p.lsDetail);
+      if (!p.helpOk) {
+        bad.push(
+          p.missingSubs.length
+            ? `hc --help lacks: ${p.missingSubs.join(', ')}`
+            : 'hc --help failed'
+        );
+      }
+      detail = `${bad.join('; ')} — update herdr-core (hc --version / hc ls --json) or check HC_BIN`;
+    }
+    checks.push(['hc capabilities', capsOk, detail, true]);
+  }
+
+  const aVer = appVersion();
+  checks.push([
+    'herdr-app',
+    !!aVer,
+    aVer || 'version unavailable (optional; Ctrl+click / herdr-app --version)',
+    false,
+  ]);
 
   const layout = appLayout();
   checks.push(['herdr-app window', !!layout, layout ? `${layout.spaces.length} space(s)` : 'not reachable (optional; use --ui hc)', false]);
 
-  const repo = repoTop(positional[0] || process.cwd());
-  checks.push(['git repo', true, repo, true]);
+  let repo = null;
+  try {
+    repo = repoTop(positional[0] || process.cwd());
+    checks.push(['git repo', true, repo, true]);
+  } catch (e) {
+    checks.push(['git repo', false, `${e.message} (pass a repo path: doctor <repo>)`, true]);
+  }
 
   let failed = 0;
   for (const [label, ok, detail, hard] of checks) {
@@ -1614,6 +2009,9 @@ function main(argv = process.argv.slice(2)) {
       break;
     case 'accept':
       cmdAccept(rest);
+      break;
+    case 'verify':
+      cmdVerify(rest);
       break;
     case 'remember':
       cmdRemember(rest);

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 — 2026-12-29
+
+Trust and stability release: workspace verification, capability probing, and safe rule edits.
+
+- **`verify <lane>`**: reads the archived task schema (`Own`, `Done when` stored at `assign`),
+  checks `git status --porcelain` for files outside `Own` (files, directories, or globs like
+  `tests/**`), and reruns the `Done when` command inside the worktree (a leading
+  `lock run --owner X --` is stripped). Supports `--json` and `--timeout` (default 180s); exits 1
+  on failure.
+- **`accept` now verifies passes**: a default pass requires a clean report and verify OK; failures
+  refuse the pass. The verdict stores evidence (`commit`, `changedFiles`, `diffStat`, `scope`,
+  `check` exit code/output tail, `report`). `--force` bypasses and is recorded as `forced: true`.
+- **`doctor` capability probe**: prints hc and herdr-app versions, validates `hc ls --json`
+  (`terminals` with `address`/`state`), checks `hc --help` for `wait`/`send`/`label`, and gives
+  actionable hints when something is missing or incompatible. Repo check no longer aborts early.
+- **`TEAM.md` edit protection**: generated files carry a marker and `team.teamMdHash` in
+  `team.json`; if TEAM.md was hand-edited, the next `up`/`recover` saves that version as
+  `TEAM.user.md` and workers are told to read both. `--force-protocol` remains a compatibility no-op.
+- Task template and TEAM.md updated to require a precise `Own` list and a runnable `Done when`
+  command, and to document `verify` / evidence.
+- Tests: added `parseTask`, `normalizeCheckCommand`, `pathMatchesOwn`, TEAM.md backup/read and
+  verify/accept integration coverage; suite now 13 tests.
+
 ## 0.2.0 — 2026-12-28
 
 Crew-inspired long-lived team upgrades, still zero-dependency Node for `herdr-app + hc`.

@@ -28,7 +28,11 @@ This is the normative version of what `team.mjs` generates into `TEAM.md`.
   are refused; `memory show|list|forget` inspect/retire entries.
 - Memory and role rules are injected into the worker bootstrap on `up`/`recover`; memory is
   guidance, not a place for task state (tasks/reports remain the source of truth).
-- `TEAM.md` is regenerated on every `up`/`recover`; put durable custom rules in memory.
+- `TEAM.md` is regenerated on every `up`/`recover`. Generated files begin with
+  `<!-- herdr-hc-team:generated v=... -->` and their hash is kept in `team.json` (`teamMdHash`).
+  If TEAM.md differs from that hash (or lacks the marker on first run), the current content is
+  saved as `TEAM.user.md` before regenerating, and workers are told to read both files; local
+  additions in `TEAM.user.md` therefore survive `up`/`recover`.
 
 ## Lane isolation
 
@@ -52,10 +56,15 @@ This is the normative version of what `team.mjs` generates into `TEAM.md`.
 A lane's task is accepted only when all are true:
 
 1. `hc` reports the worker finished its turn (idle/done) — no longer `working`.
-2. `git -C <worktree> status --short` and `diff --stat` show changes limited to `Own`.
-3. The "Done when" command passes (re-run by the lead when uncertain).
+2. `verify <lane>` passes: `git status` shows changed files limited to the task's `Own` patterns
+   (files, directories, or globs), and the task's `Done when` command exits 0 in the worktree.
+   `assign` stores both fields from the task file; a leading `lock run --owner X --` is stripped
+   before rerunning.
+3. The "Done when" command passes (rerun by the lead via `verify` / `accept`).
 4. `reports/<task-id>.md` exists and ends with `STATUS: done`, with `UNVERIFIED: none`.
-5. Lead records `accept <lane>` after checking; issues go back via `send` with a new task or fix.
+5. Lead records `accept <lane>`, which reruns verify for a pass and stores the evidence (commit,
+   changed files, diff stat, scope result, check exit code/output tail, report status). Issues go
+   back via `send`. `accept --force` bypasses failures and is recorded as `forced: true`.
 
 Otherwise: `blocked` → answer the exact ask via `send`; `failed` → decide retry, narrower task,
 or take over; no response for too long → `hc read <worker> --lines 60`, then `hc interrupt`.

@@ -61,6 +61,29 @@
 - `team.mjs lock status` prints the holder pid and whether the process is alive.
 - If the pid is gone, the lead may run `team.mjs lock break`; otherwise wait or ask the holder.
 
+## `doctor` reports hc capability failures
+
+- `hc ls --json failed: ... (is herdr-core running?)`: start herdr-core / the Herdr app and retry;
+  if it still fails, update `hc` (the skill needs the JSON `ls` shape with `terminals[].address`
+  and `terminals[].state`).
+- `hc --help lacks: wait, send, label`: your `hc` is older than this skill expects; update
+  herdr-core or point `HC_BIN` at the current binary.
+- `herdr-app` or `git repo` warnings/failures: pass the repo path (`doctor E:\proj`); app checks are
+  optional when launching with `--ui hc`.
+
+## `verify` fails or `accept` refuses a pass
+
+- `changes outside Own: ...`: the worker edited files not listed in the task's `Own`. Either send
+  it back to revert/move the change (preferred) or, if the task file's `Own` was wrong, update the
+  task metadata and re-verify; `accept --issues` records the problem.
+- `Done when failed (exit N): ...`: rerun `verify <lane> --json` to see the command and output
+  tail; fix the code or the task's `Done when` command. A timeout means the check is too slow —
+  pass `--timeout 600` or make the check narrower.
+- `task has no Own list / no runnable Done when command — check skipped`: the task was written
+  without a machine-checkable field (or assigned before v0.3). Update the task template so future
+  tasks include `Own:` and `Done when:`; use `--force --note "..."` only when you checked manually.
+- `--force` is recorded as `forced: true` in the verdict evidence — use it sparingly and say why.
+
 ## `accept` refuses a pass
 
 - Check the latest report: it must contain `STATUS: done` and `UNVERIFIED: none` (word `none`, or

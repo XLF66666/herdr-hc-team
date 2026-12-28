@@ -36,7 +36,8 @@ node <skill-dir>/scripts/team.mjs status
 node <skill-dir>/scripts/team.mjs assign api <task-file-or-markdown>
 node <skill-dir>/scripts/team.mjs collect
 node <skill-dir>/scripts/team.mjs brief
-node <skill-dir>/scripts/team.mjs accept api --note "diff and tests checked"
+node <skill-dir>/scripts/team.mjs verify api
+node <skill-dir>/scripts/team.mjs accept api --note "verify ok, diff reviewed"
 node <skill-dir>/scripts/team.mjs remember api "pytest -q before reporting"
 ```
 
@@ -45,6 +46,7 @@ node <skill-dir>/scripts/team.mjs remember api "pytest -q before reporting"
 ```
 <repo>-team/                     (default wt-root, outside the repo so it never dirties git)
   TEAM.md                        generated team rulebook every worker must read first
+  TEAM.user.md                   local rules preserved from a hand-edited TEAM.md (also read)
   team.json                      state: lanes, branches, worktrees, terminals, space
   tasks/QUEUE.md                 lead's queue
   tasks/task-template.md         task shape
@@ -60,14 +62,15 @@ node <skill-dir>/scripts/team.mjs remember api "pytest -q before reporting"
 
 | Command | What it does |
 |---|---|
-| `doctor` | Checks node/git/hc/herdr-app/repo readiness. |
+| `doctor [repo]` | Checks node/git/hc/herdr-app/repo plus hc version, `hc ls --json` shape and wait/send/label support; prints actionable hints. |
 | `up --name N --repo R --lanes a,b:tester [--agent "claude"] [--wt-root P] [--base HEAD] [--ui auto\|app\|hc] [--no-launch] [--dry-run] [--relaunch] [--force-protocol]` | Creates worktrees + team files, launches one Herdr tab per worker in a dedicated space `"<Name> team"` (or via `hc run`), sends each worker its bootstrap prompt (role rules + memory). Idempotent: re-running adds new lanes and never touches live workers or existing worktrees. Lane roles: `implementer` (default), `reviewer`, `tester`, `analyst`. `TEAM.md` is regenerated on every `up`/`recover`. |
 | `status [--json]` | Live table: lane, role, terminal, worker status (idle/working/blocked/error/offline), verdict, lock owner, latest task/report. |
-| `assign <lane> <task-file \| -> [--force]` | Archives the task, then sends `[from:lead] TASK <id>` with the report path and report rules. Refuses busy workers; refuses `Decision level: hard-to-undo` tasks lacking `User confirmation:`. Clears the old verdict. `-` reads stdin. |
+| `assign <lane> <task-file \| -> [--force]` | Archives the task, parses and stores `Own` and `Done when` for verification, then sends `[from:lead] TASK <id>` with the report path and report rules. Refuses busy workers; refuses `Decision level: hard-to-undo` tasks lacking `User confirmation:`. Clears the old verdict. `-` reads stdin. Task `Own` must be files/dirs/globs and `Done when` a runnable command. |
 | `send <lane> <message> [--force]` | Guarded follow-up message (auto-prefixed `[from:lead]`). Refuses if the worker is busy unless `--force`. |
 | `collect [lane...] [--full] [--json]` | Pulls each lane's live state + latest report's `STATUS:` / `RESULT:` / `UNVERIFIED:` lines. `--full` prints full reports. |
 | `brief [--json]` | Attention-first summary: offline/blocked/error, reports awaiting accept, `issues` verdicts, lock. Start every check-in with this. |
-| `accept <lane> [--issues\|--blocked] [--note "..."] [--force]` | Record the lead's verdict (default `pass`) into `team.verdict` on the terminal label. `pass` requires a report with `STATUS: done` and `UNVERIFIED: none`; `--issues`/`--blocked` record problems. |
+| `verify <lane> [--json] [--timeout S]` | Worktree evidence: changed files vs task `Own`, out-of-scope list, rerun `Done when` command (strips a leading `lock run --owner X --`). Exit 1 on failure. |
+| `accept <lane> [--issues\|--blocked] [--note "..."] [--timeout S] [--force]` | Record the lead's verdict (default `pass`) into `team.verdict` on the terminal label. `pass` requires a clean report (`STATUS: done`, `UNVERIFIED: none`) **and** verify OK; evidence (commit, changed files, scope, check exit code) is stored in the verdict. `--issues`/`--blocked` record problems; `--force` bypasses and is recorded as forced. |
 | `remember <lane\|lead> "..."` | Save one long-term lesson to `memory/<owner>.md` (max entries/chars, refuses credentials). |
 | `memory show\|list\|forget ...` | Inspect or retire memory entries. |
 | `wait <lane> [--timeout S]` | Waits on one worker using `hc wait` (never sleep/poll). For workers launched via `hc run` under the lead, prefer `hc wait --children all`; for workers in separate Herdr tabs, wait lane by lane in separate tool calls. |
@@ -88,11 +91,13 @@ node <skill-dir>/scripts/team.mjs remember api "pytest -q before reporting"
    terminal); for workers in separate Herdr tabs, call `wait <lane> --timeout 180` for one lane
    at a time, ending the tool call after each wait so reports/messages can arrive.
 5. **Collect evidence, not claims.** Run `brief` then `collect`. For each report: open the report,
-   inspect `git -C <worktree> diff`, run the "done when" check yourself (or
-   `lock run --owner lead -- <cmd>`), and confirm no files outside the lane changed.
-6. Record the verdict with `accept <lane> --note "..."` (or `--issues --note "..."` / `--blocked`).
-   If issues, send the gaps back with `send <lane> "..."`, or `assign` the next task. Reuse workers.
-   Save a lasting lesson with `remember <lane|lead> "..."` so the next task starts smarter.
+   inspect `git -C <worktree> diff`, run `verify <lane>` (rechecks `Own` scope and reruns
+   `Done when`), and confirm no files outside the lane changed.
+6. Record the verdict with `accept <lane> --note "..."` (verify runs again automatically; evidence
+   is saved) or `--issues --note "..."` / `--blocked`. If issues, send the gaps back with
+   `send <lane> "..."`, or `assign` the next task. Reuse workers. Save a lasting lesson with
+   `remember <lane|lead> "..."` so the next task starts smarter. Use `--force` only after checking
+   by hand; it is recorded in the verdict.
 7. **Integrate only when the user allows it.** The lead merges/cherry-picks in the main
    checkout; workers never merge, push, or touch the main checkout. After integrating, delete the
    merged branch with `git branch -d` (never `git clean -ffdx`).
@@ -122,7 +127,10 @@ node <skill-dir>/scripts/team.mjs remember api "pytest -q before reporting"
 - `analyst` — researches and proposes; does not edit code unless asked.
 - Tasks marked `Decision level: hard-to-undo` (drops, deletes, rewrites, force pushes) must include
   `User confirmation: <who said so and when>` before `assign` will send them.
-- `TEAM.md` is regenerated on every `up`/`recover`; put persistent rules in memory, not hand edits.
+- `TEAM.md` is regenerated on every `up`/`recover`; if you hand-edit it, the next run saves your
+  version as `TEAM.user.md` and workers read both. Put persistent rules in memory or `TEAM.user.md`.
+- Task files need a precise `Own` (files/dirs/globs) and a runnable `Done when` command; `verify`
+  and `accept` enforce them.
 
 ## Evidence-based acceptance (why this skill exists)
 
