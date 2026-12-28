@@ -1,0 +1,38 @@
+{
+  "name": "herdr-hc-team",
+  "version": "0.1.0",
+  "description": "Multi-agent team skill for the new Herdr desktop app (herdr-app) and herdr-core (hc): one lead + 2-4 workers, git worktrees, evidence-based acceptance, heavy-job lock, crash recovery.",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "herdr-hc-team": "scripts/team.mjs"
+  },
+  "files": [
+    "SKILL.md",
+    "README.md",
+    "LICENSE",
+    "scripts",
+    "templates",
+    "references"
+  ],
+  "scripts": {
+    "test": "node --test test/team.test.mjs",
+    "doctor": "node scripts/team.mjs doctor"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "herdr",
+    "herdr-app",
+    "herdr-core",
+    "hc",
+    "multi-agent",
+    "agent-team",
+    "claude-code",
+    "codex",
+    "atomcode",
+    "skill"
+  ],
+  "license": "MIT"
+}
