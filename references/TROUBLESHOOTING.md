@@ -61,6 +61,20 @@
 - `team.mjs lock status` prints the holder pid and whether the process is alive.
 - If the pid is gone, the lead may run `team.mjs lock break`; otherwise wait or ask the holder.
 
+## `accept` refuses a pass
+
+- Check the latest report: it must contain `STATUS: done` and `UNVERIFIED: none` (word `none`, or
+  Chinese `无`). If the worker left items unverified, send it back with `send` or record
+  `accept <lane> --issues --note "..."`.
+
+## Memory refused or not injected
+
+- `remember` rejects text that looks like credentials (API keys, tokens, passwords, private keys);
+  rephrase without the secret.
+- Memory caps apply per owner; run `memory list` and `memory forget <owner> <n>` to free room.
+- Roles/memory are injected on `up`/`recover`; restart or `recover` a live worker to refresh its
+  bootstrap, or message it the lesson directly.
+
 ## `down` / cleanup
 
 - `down` kills the team's worker terminals only. `--tabs` closes those tabs. `--space` closes the

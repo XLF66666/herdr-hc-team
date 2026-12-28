@@ -1,8 +1,11 @@
 # herdr-hc-team
 
 A native multi-agent **team skill for the new Herdr desktop app (`herdr-app`) + herdr-core (`hc`)**.
-One lead orchestrator, 2–4 workers — each in its own git worktree and its own Herdr tab — with a
-tiny task protocol, evidence-based acceptance, a heavy-job lock, and one-command recovery.
+One lead orchestrator, 2–4 role-tagged workers (`implementer` / `reviewer` / `tester` / `analyst`) —
+each in its own git worktree and its own Herdr tab — with a tiny task protocol, persistent
+per-worker memory, verdict-based acceptance, a heavy-job lock, a `brief` attention summary, and
+one-command recovery. Inspired by [singlebase-us/crew](https://github.com/singlebase-us/crew)'s
+long-lived employees, but zero-dependency and native to `herdr-app + hc`.
 
 Unlike most existing `herdr-team` / `herdr-orchestration` skills, it does **not** depend on the
 legacy `herdr` CLI, `HERDR_ENV=1`, bash, `jq`, or Python. It runs on **Windows, macOS, and Linux**
@@ -14,18 +17,24 @@ with only Node.js 18+, git, and `hc`.
 ## 中文简介
 
 专为**新版 Herdr 桌面版（herdr-app）+ herdr-core（hc）**写的多 agent 团队 skill：
-1 个主控（lead）+ 2~4 个 worker，每个 worker 一个独立 git worktree、一个独立 Herdr 标签页；
-5 行任务书 + `STATUS: done|blocked|failed` 一行式回报；主控按 git diff 和测试命令验收；
-自带重任务锁；worker 掉线后 `recover` 原地拉起；不依赖旧 `herdr` CLI / bash / jq / Python，
-Windows、macOS、Linux 通用。
+1 个主控（lead）+ 2~4 个带角色的 worker（implementer / reviewer / tester / analyst），
+每个 worker 一个独立 git worktree、一个独立 Herdr 标签页；
+5 行任务书 + 一行式 `RESULT:` / `UNVERIFIED:` / `STATUS:` 回报；主控按 git diff 和测试命令验收，
+并用 `accept` 记录 pass / issues / blocked 结论（写进终端标签，侧边栏可见）；
+支持**长期员工记忆**（`remember` / `memory`，启动时自动注入，自动拒绝密钥凭据）；
+`brief` 一屏列出所有需处理项；自带重任务锁；worker 掉线后 `recover` / `revive` 原地拉起；
+不依赖旧 `herdr` CLI / bash / jq / Python，Windows、macOS、Linux 通用。
 
 ```powershell
 git clone git@gitee.com:xie-linfeng-666/herdr-hc-team.git E:\herdr-hc-team
 cd E:\herdr-hc-team
 node scripts\team.mjs doctor
-node scripts\team.mjs up --name MyApp --repo <你的git仓库> --lanes api,ui,tests
+node scripts\team.mjs up --name MyApp --repo <你的git仓库> --lanes api,ui:reviewer,tests:tester
 node scripts\team.mjs assign api <任务文件>
 node scripts\team.mjs collect
+node scripts\team.mjs accept api --note "diff + tests checked"
+node scripts\team.mjs remember api "pytest -q always before reporting"
+node scripts\team.mjs brief
 ```
 
 安装给 agent 用：`npx skills add E:\herdr-hc-team --skill herdr-hc-team -g`（或把该目录放进
@@ -98,7 +107,9 @@ api,tests and give api this task: ..."*
   tasks/QUEUE.md              the lead's queue
   tasks/task-template.md      5-line task template
   tasks/<task-id>.md          each assigned task, archived
-  reports/<task-id>.md        each worker's report (ends with STATUS: done|blocked|failed)
+  reports/<task-id>.md        each worker's report (RESULT + UNVERIFIED + STATUS lines)
+  memory/lead.md              lead's long-term lessons
+  memory/<lane>.md            each worker's long-term memory (injected on launch/recover)
   lock.json                   heavy-job lock (one build/test at a time)
   worktrees/<prefix>-<lane>/  git worktree on branch team/<prefix>-<lane>
 ```
@@ -114,8 +125,14 @@ Goal:     one sentence
 Plan:     short bullets (your approach, not micro-steps)
 Own:      files/dirs you own + branch
 Done when: exact command (e.g. node scripts/team.mjs lock run --owner api -- pytest -q)
-Report:   <repo>-team/reports/<id>.md  — end with: STATUS: done|blocked|failed — <one line>
+Report:   <repo>-team/reports/<id>.md  — include RESULT: PASS|FAIL + UNVERIFIED: none|..., end with STATUS: done|blocked|failed
 ```
+
+Role templates (`templates/roles/*.md`) are included in every bootstrap: reviewers only review
+(read-only lanes recommended), testers run the suite, implementers edit code, analysts research.
+Tasks marked `Decision level: hard-to-undo` must also carry `User confirmation: <who/when>` or
+`assign` refuses them. `accept <lane>` records the lead's verdict on the terminal label; a passing
+accept requires a report with `STATUS: done` and `UNVERIFIED: none`.
 
 - Lead assigns and verifies; workers report and stop. **Workers never message each other**
   unless the user's task explicitly makes two lanes collaborate through files.
@@ -131,14 +148,23 @@ Report:   <repo>-team/reports/<id>.md  — end with: STATUS: done|blocked|failed
 | `status [--json]` | Live per-lane table with hc status, lock owner, last task/report. |
 | `assign <lane> <file\|->` | Archive task and send `[from:lead] TASK ...`; refuses busy workers. |
 | `send <lane> <msg>` | Guarded follow-up message. |
-| `collect [lane...]` | Per-lane live state + latest `STATUS:` line (`--full`, `--json`). |
+| `collect [lane...]` | Per-lane live state + latest report `STATUS:`/`RESULT:`/`UNVERIFIED:` lines (`--full`, `--json`). |
+| `brief [--json]` | Attention-first summary: blocked/error/offline, reports awaiting accept, `issues` verdicts, lock. |
+| `accept <lane> [--issues\|--blocked] [--note "..."]` | Record verdict on `team.verdict` label; pass requires a clean report. |
+| `remember <lane\|lead> "..."` | Save a long-term lesson to `memory/<owner>.md` (refuses secrets, capped). |
+| `memory show\|list\|forget ...` | Inspect or retire long-term memory entries. |
 | `wait <lane>` | Wait on one worker through `hc wait` (no sleep/poll). Use `hc wait --children all` for hc-run children under the lead. |
 | `lock ...` | Shared heavy-job lock: `status`, `acquire`, `release`, `break`, `run`. |
-| `recover` | Relaunch dead workers in the same worktree and space. |
+| `recover` (alias `revive`) | Relaunch dead workers in the same worktree and space; refreshes `TEAM.md`. |
 | `down` | Kill worker terminals (`--tabs` closes their tabs, `--space` closes the team space). |
 
 Useful options: `--wt-root`, `--base`, `--prefix`, `--agent`, `--ui app|hc|auto`,
-`--no-launch`, `--dry-run`, `--relaunch`, `--force-protocol`. Run `node scripts/team.mjs <cmd> --help`.
+`--no-launch`, `--dry-run`, `--relaunch`, `--force-protocol`. Lane syntax `--lanes api,ui:reviewer,tests:tester`
+(default role `implementer`). Run `node scripts/team.mjs <cmd> --help`.
+
+Note: `TEAM.md` is regenerated on every `up` / `recover`, so don't hand-edit it — put lasting rules
+in `templates/TEAM.md` or the lead's memory (`remember lead "..."`). Cleanup after integration uses
+`git branch -d`, never `git clean -ffdx`.
 
 ## How it uses hc and herdr-app
 
@@ -168,6 +194,10 @@ This skill takes the good parts of earlier community work and rewrites the mecha
 - `dailybothq/herdr-peers@herdr-peers` — explicit lead ownership and message discipline.
 - Agent-kit "herdr-team" (dev.to article _How I Manage 13 AI Coding Agents Across 10 Projects_) —
   5-line task briefs, `[from:lead]` messages, one-line `STATUS:` reports, cross-model review.
+- [`singlebase-us/crew`](https://github.com/singlebase-us/crew) — long-lived employee roles,
+  persistent per-employee memory (size-capped, credential-refusing), verdicts, brief summary,
+  `RESULT:` / `UNVERIFIED:` report headers and decision levels ("hard-to-undo needs user
+  confirmation"). Re-implemented in zero-dependency Node for `herdr-app + hc`.
 
 ## Compatibility
 

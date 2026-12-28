@@ -9,6 +9,7 @@ import {
   slugPrefix,
   splitCommand,
   validateLanes,
+  parseLaneSpecs,
   parseArgs,
   defaultWtRoot,
   UsageError,
@@ -43,6 +44,15 @@ test('validateLanes accepts valid lanes and rejects bad ones', () => {
   assert.throws(() => validateLanes('api,api'), /duplicate/);
   assert.throws(() => validateLanes('a,b,c,d,e'), /at most 4/);
   assert.throws(() => validateLanes('API!'), /invalid lane/);
+});
+
+test('parseLaneSpecs supports roles', () => {
+  assert.deepEqual(parseLaneSpecs('api,ui:reviewer,tests:tester'), [
+    { lane: 'api', role: 'implementer', roleExplicit: false },
+    { lane: 'ui', role: 'reviewer', roleExplicit: true },
+    { lane: 'tests', role: 'tester', roleExplicit: true },
+  ]);
+  assert.throws(() => parseLaneSpecs('api:boss'), /invalid role/);
 });
 
 test('splitCommand handles quotes', () => {
@@ -158,6 +168,113 @@ test('integration: up, idempotent up, dry-run, lock, assign guard', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     } catch {
       /* best effort on Windows */
+    }
+  }
+});
+
+test('integration: roles, memory, accept gate and brief', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hcr-team-v2-'));
+  const repo = path.join(tmp, 'repo');
+  const wtRoot = path.join(tmp, 'teamroot');
+  fs.mkdirSync(repo, { recursive: true });
+  git(['init', '-b', 'main'], repo);
+  git(['config', 'user.email', 'test@example.com'], repo);
+  git(['config', 'user.name', 'Test User'], repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n');
+  git(['add', '.'], repo);
+  git(['commit', '-m', 'init'], repo);
+
+  try {
+    const up = runCli(['up', '--name', 'Demo', '--repo', repo, '--lanes', 'api:implementer,rev:reviewer', '--wt-root', wtRoot, '--no-launch']);
+    assert.equal(up.status, 0, up.stderr);
+    const teamFile = path.join(wtRoot, 'team.json');
+    const team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    assert.equal(team.lanes.find((l) => l.lane === 'rev').role, 'reviewer');
+    const teamMd = fs.readFileSync(path.join(wtRoot, 'TEAM.md'), 'utf8');
+    assert.match(teamMd, /reviewer/);
+    assert.match(teamMd, /remember/);
+    assert.ok(!teamMd.includes('{{'));
+
+    // re-running up without explicit roles keeps the existing role
+    const up2 = runCli(['up', '--name', 'Demo', '--repo', repo, '--lanes', 'api,rev', '--wt-root', wtRoot, '--no-launch']);
+    assert.equal(up2.status, 0, up2.stderr);
+    const teamAfter = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    assert.equal(teamAfter.lanes.find((l) => l.lane === 'rev').role, 'reviewer');
+
+    // memory: add, refuse secret, show, list, forget
+    let r = runCli(['remember', 'api', 'Always run pytest -q before reporting', '--wt-root', wtRoot]);
+    assert.equal(r.status, 0, r.stderr);
+    const memFile = path.join(wtRoot, 'memory', 'api.md');
+    assert.match(fs.readFileSync(memFile, 'utf8'), /Always run pytest/);
+    r = runCli(['remember', 'api', 'api_key: sk-abcdefghijklmnopqrstuvwx', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /credential|secret/i);
+    assert.ok(!fs.readFileSync(memFile, 'utf8').includes('sk-abc'));
+    r = runCli(['remember', 'lead', 'Keep lanes split by file area', '--wt-root', wtRoot]);
+    assert.equal(r.status, 0, r.stderr);
+    r = runCli(['memory', 'show', 'api', '--wt-root', wtRoot]);
+    assert.match(r.stdout, /Always run pytest/);
+    r = runCli(['memory', 'list', '--wt-root', wtRoot]);
+    assert.match(r.stdout, /api\s+1 entries/);
+    r = runCli(['memory', 'forget', 'api', '1', '--wt-root', wtRoot]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!fs.readFileSync(memFile, 'utf8').includes('Always run pytest'));
+
+    // accept gate: no report -> refused
+    r = runCli(['accept', 'api', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /no report file/i);
+
+    // prepare report paths as if tasks were assigned
+    teamAfter.lanes.find((l) => l.lane === 'api').latestTask = 'demo-api-1';
+    teamAfter.lanes.find((l) => l.lane === 'api').latestReport = path.join(wtRoot, 'reports', 'demo-api-1.md');
+    teamAfter.lanes.find((l) => l.lane === 'rev').latestTask = 'demo-rev-1';
+    teamAfter.lanes.find((l) => l.lane === 'rev').latestReport = path.join(wtRoot, 'reports', 'demo-rev-1.md');
+    fs.writeFileSync(teamFile, JSON.stringify(teamAfter, null, 2));
+    fs.mkdirSync(path.join(wtRoot, 'reports'), { recursive: true });
+    fs.writeFileSync(
+      path.join(wtRoot, 'reports', 'demo-api-1.md'),
+      '# demo-api-1\n\nRESULT: PASS\nUNVERIFIED: none\n\n## Verification\n- runs ok\n\nSTATUS: done — done\n'
+    );
+    fs.writeFileSync(
+      path.join(wtRoot, 'reports', 'demo-rev-1.md'),
+      '# demo-rev-1\n\nRESULT: PASS\nUNVERIFIED: 2 checks not run\n\nSTATUS: done — done\n'
+    );
+    // unverified items block a pass accept
+    r = runCli(['accept', 'rev', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /unverified/i);
+    // issues verdict is accepted
+    r = runCli(['accept', 'rev', '--issues', '--note', 'needs tests', '--wt-root', wtRoot]);
+    assert.equal(r.status, 0, r.stderr);
+    // clean pass accept
+    r = runCli(['accept', 'api', '--note', 'verified', '--wt-root', wtRoot]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /accepted api: pass/);
+    const after = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    assert.equal(after.lanes.find((l) => l.lane === 'api').verdict.result, 'pass');
+    assert.equal(after.lanes.find((l) => l.lane === 'rev').verdict.result, 'issues');
+
+    // brief reports attention for the issues verdict and shows JSON fields
+    r = runCli(['brief', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 0, r.stderr);
+    const brief = JSON.parse(r.stdout);
+    assert.ok(brief.lanes.find((l) => l.lane === 'api').verdict === 'pass');
+    assert.ok(!brief.attention.some((a) => /api: report ready/.test(a)));
+    assert.ok(brief.attention.some((a) => /rev: report ready/.test(a)));
+    assert.ok(brief.attention.some((a) => /rev: verdict issues/.test(a)));
+
+    // hard-to-undo task without user confirmation is refused before archiving
+    const hard = path.join(tmp, 'hard.md');
+    fs.writeFileSync(hard, 'Goal: drop legacy export\nDecision level: hard-to-undo\nOwn: api.py\n');
+    r = runCli(['assign', 'api', hard, '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /User confirmation/i);
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      /* best effort */
     }
   }
 });
