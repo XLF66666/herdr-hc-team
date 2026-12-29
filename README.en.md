@@ -12,6 +12,8 @@ One lead + 2–4 role-tagged workers, each in its own git worktree, branch and H
 [![tests](https://img.shields.io/badge/tests-18%20passing-brightgreen)](test/team.test.mjs)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
+[GitHub](https://github.com/XLF66666/herdr-hc-team) · [Gitee](https://gitee.com/xie-linfeng-666/herdr-hc-team)
+
 [中文](README.md) · **English**
 
 </div>
