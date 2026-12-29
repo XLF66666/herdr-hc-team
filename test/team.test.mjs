@@ -169,6 +169,20 @@ test('integration: up, idempotent up, dry-run, lock, assign guard', () => {
     assert.equal(rel.status, 0, rel.stderr);
     assert.equal(fs.existsSync(path.join(wtRoot, 'lock.json')), false);
 
+    // release requires --owner (or --force): without one the lock must stay
+    const acq = runCli(['lock', 'acquire', '--owner', 'api', '--wt-root', wtRoot]);
+    assert.equal(acq.status, 0, acq.stderr);
+    const relNoOwner = runCli(['lock', 'release', '--wt-root', wtRoot]);
+    assert.equal(relNoOwner.status, 2);
+    assert.match(relNoOwner.stderr, /--owner/);
+    assert.equal(fs.existsSync(path.join(wtRoot, 'lock.json')), true, 'lock must remain when release has no owner');
+    const relWrong = runCli(['lock', 'release', '--owner', 'ui', '--wt-root', wtRoot]);
+    assert.equal(relWrong.status, 2);
+    assert.match(relWrong.stderr, /held by api/);
+    const relForce = runCli(['lock', 'release', '--force', '--wt-root', wtRoot]);
+    assert.equal(relForce.status, 0, relForce.stderr);
+    assert.equal(fs.existsSync(path.join(wtRoot, 'lock.json')), false);
+
     // lock run failure still releases and propagates failure
     const fail = runCli(['lock', 'run', '--owner', 'api', '--wt-root', wtRoot, '--', process.execPath, '-e', 'process.exit(3)']);
     assert.equal(fail.status, 3);
@@ -238,6 +252,7 @@ test('integration: roles, memory, accept gate and brief', () => {
     // prepare report paths as if tasks were assigned
     teamAfter.lanes.find((l) => l.lane === 'api').latestTask = 'demo-api-1';
     teamAfter.lanes.find((l) => l.lane === 'api').latestReport = path.join(wtRoot, 'reports', 'demo-api-1.md');
+    teamAfter.lanes.find((l) => l.lane === 'api').taskMeta = parseTask('Goal: note\nOwn: README.md\nDone when: node -e "process.exit(0)"\n');
     teamAfter.lanes.find((l) => l.lane === 'rev').latestTask = 'demo-rev-1';
     teamAfter.lanes.find((l) => l.lane === 'rev').latestReport = path.join(wtRoot, 'reports', 'demo-rev-1.md');
     fs.writeFileSync(teamFile, JSON.stringify(teamAfter, null, 2));
@@ -466,6 +481,36 @@ test('integration: verify checks Own scope and Done when, accept records evidenc
     assert.equal(out.verdict.evidence.check.ok, true);
     assert.equal(out.verdict.evidence.check.exitCode, 0);
     assert.deepEqual(out.verdict.evidence.scope.own, ['README.md']);
+
+    // no task metadata (legacy state) no longer passes verify silently
+    let saved = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    saved.lanes.find((l) => l.lane === 'api').taskMeta = null;
+    fs.writeFileSync(teamFile, JSON.stringify(saved, null, 2));
+    r = runCli(['verify', 'api', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 1);
+    ev = JSON.parse(r.stdout);
+    assert.equal(ev.ok, false);
+    assert.ok(ev.problems.some((p) => /no task metadata/.test(p)));
+    saved.lanes.find((l) => l.lane === 'api').taskMeta = parseTask('Goal: edit readme\nOwn: README.md\nDone when: node -e "process.exit(0)"\n');
+    fs.writeFileSync(teamFile, JSON.stringify(saved, null, 2));
+
+    // a committed out-of-scope change is still caught (baseline vs HEAD, not just git status)
+    fs.writeFileSync(path.join(lane.worktree, 'committed-extra.txt'), 'committed outside Own\n');
+    git(['add', '-A'], lane.worktree);
+    git(['commit', '-m', 'sneaky commit'], lane.worktree);
+    assert.equal(git(['status', '--porcelain=v1', '-uall'], lane.worktree), '', 'worktree should be clean after commit');
+    r = runCli(['verify', 'api', '--wt-root', wtRoot, '--json']);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    ev = JSON.parse(r.stdout);
+    assert.equal(ev.ok, false);
+    assert.equal(ev.scope.ok, false);
+    assert.ok(ev.scope.outOfScope.includes('committed-extra.txt'));
+    assert.ok(ev.commits.length >= 1, 'committed work since baseline should be listed');
+    assert.match(ev.baseline, /^[0-9a-f]{40}$/);
+    r = runCli(['accept', 'api', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /outside Own/i);
+    assert.match(r.stderr, /committed-extra\.txt/);
   } finally {
     try {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -602,6 +647,12 @@ test('integration: memory v2 types, dedupe, expiry/prune, relevant injection and
     const out = JSON.parse(r.stdout);
     assert.match(out.verdict.learned, /duplicate of entry/);
     assert.equal((fs.readFileSync(memFile, 'utf8').match(/Clear cache before migration/g) || []).length, 1);
+
+    // --learn is only allowed when accepting a pass
+    r = runCli(['accept', 'api', '--issues', '--learn', 'Should not be saved', '--wt-root', wtRoot]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /only allowed when accepting a pass/);
+    assert.ok(!fs.readFileSync(memFile, 'utf8').includes('Should not be saved'));
   } finally {
     try {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -780,4 +831,212 @@ test('assign archives task and enforces guard logic via offline worker', () => {
   const v = runCli(['--version']);
   assert.equal(v.status, 0);
   assert.match(v.stdout.trim(), /^\d+\.\d+\.\d+$/);
+});
+
+const FAKE_HC_SOURCE = String.raw`import fs from 'node:fs';
+const stateFile = process.env.FAKE_HC_STATE;
+const load = () => (fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : { terminals: [], next: 100, messages: [] });
+const save = (s) => fs.writeFileSync(stateFile, JSON.stringify(s, null, 2));
+const args = process.argv.slice(2);
+const cmd = args[0];
+const s = load();
+const die = (msg, code = 2) => { console.error(msg); process.exit(code); };
+if (cmd === '--version') { console.log('hc 0.1.99-fake'); process.exit(0); }
+if (cmd === 'ls') {
+  const labels = [];
+  for (let i = 1; i < args.length; i++) if (args[i] === '--label') labels.push(args[++i]);
+  const match = (t) => labels.every((kv) => {
+    const idx = kv.indexOf('=');
+    return t.labels && t.labels[kv.slice(0, idx)] === kv.slice(idx + 1);
+  });
+  console.log(JSON.stringify({ terminals: s.terminals.filter((t) => t.state === 'live' && match(t)) }));
+  process.exit(0);
+}
+if (cmd === 'label') {
+  const addr = args[1];
+  const t = s.terminals.find((x) => x.address === addr);
+  if (!t) die('no terminal ' + addr, 3);
+  for (const kv of args.slice(2)) {
+    const idx = kv.indexOf('=');
+    const k = kv.slice(0, idx), v = kv.slice(idx + 1);
+    if (v === '') delete t.labels[k]; else t.labels[k] = v;
+  }
+  save(s);
+  console.log('{}');
+  process.exit(0);
+}
+if (cmd === 'send') {
+  const force = args.includes('--force');
+  const rest = args.slice(1).filter((a) => a !== '--force');
+  const addr = rest[0], text = rest[1];
+  const t = s.terminals.find((x) => x.address === addr);
+  if (!t) die('no terminal ' + addr, 3);
+  if (t.status === 'blocked' && !force) die('error: terminal is blocked; pass --force', 9);
+  s.messages.push({ terminal: addr, text, force });
+  save(s);
+  console.log(JSON.stringify({ started: true }));
+  process.exit(0);
+}
+if (cmd === 'wait') {
+  let addr = null;
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--timeout') { i++; continue; }
+    if (args[i] === '--json') continue;
+    addr = args[i];
+  }
+  if (!addr) die('wait needs a terminal', 2);
+  console.log(JSON.stringify({ terminal: addr, reason: 'done', ok: true }));
+  process.exit(0);
+}
+if (cmd === 'kill') {
+  s.terminals = s.terminals.filter((x) => x.address !== args[1]);
+  save(s);
+  console.log('{}');
+  process.exit(0);
+}
+if (cmd === 'run') {
+  const nameIdx = args.indexOf('--name');
+  const name = nameIdx > -1 ? args[nameIdx + 1] : null;
+  const labels = {};
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--label') {
+      const kv = args[++i];
+      const idx = kv.indexOf('=');
+      labels[kv.slice(0, idx)] = kv.slice(idx + 1);
+    }
+  }
+  const addr = 't' + (s.next++);
+  s.terminals.push({ address: addr, name, state: 'live', status: 'idle', labels });
+  save(s);
+  console.log(JSON.stringify({ address: addr }));
+  process.exit(0);
+}
+die('fake hc: unknown command ' + cmd);
+`;
+
+const FAKE_APP_SOURCE = String.raw`const args = process.argv.slice(2);
+if (args[0] === 'ls') { console.log(JSON.stringify({ spaces: [] })); process.exit(0); }
+if (args[0] === '--version' || args[0] === 'version') { console.log('herdr-app 0.1.99-fake'); process.exit(0); }
+console.log('{}');
+`;
+
+test('integration: stub hc end-to-end — up, status, label fallback, assign, blocked send, wait all, gated approve, recover, down', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hcr-team-e2e-'));
+  const repo = path.join(tmp, 'repo');
+  const wtRoot = path.join(tmp, 'teamroot');
+  const wtRoot2 = path.join(tmp, 'gatedroot');
+  const hcStub = path.join(tmp, 'fake-hc.mjs');
+  const appStub = path.join(tmp, 'fake-app.mjs');
+  const stateFile = path.join(tmp, 'hc-state.json');
+  fs.writeFileSync(hcStub, FAKE_HC_SOURCE);
+  fs.writeFileSync(appStub, FAKE_APP_SOURCE);
+  const env = { HC_BIN: hcStub, HERDR_APP_BIN: appStub, FAKE_HC_STATE: stateFile };
+  const readState = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const writeState = (s) => fs.writeFileSync(stateFile, JSON.stringify(s, null, 2));
+
+  fs.mkdirSync(repo, { recursive: true });
+  git(['init', '-b', 'main'], repo);
+  git(['config', 'user.email', 'test@example.com'], repo);
+  git(['config', 'user.name', 'Test User'], repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n');
+  git(['add', '.'], repo);
+  git(['commit', '-m', 'init'], repo);
+
+  try {
+    // up launches real workers through the stub hc (--ui hc)
+    let r = runCli(['up', '--name', 'Demo', '--repo', repo, '--lanes', 'api,tests:tester', '--wt-root', wtRoot, '--ui', 'hc'], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const teamFile = path.join(wtRoot, 'team.json');
+    let team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    const apiAddr = team.lanes.find((l) => l.lane === 'api').terminal;
+    assert.match(apiAddr, /^t\d+$/);
+    assert.ok(readState().terminals.some((t) => t.address === apiAddr && t.labels.worker === 'demo-api'));
+
+    r = runCli(['status', '--wt-root', wtRoot, '--json'], { env });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(JSON.parse(r.stdout).lanes.every((l) => l.status === 'idle'));
+
+    // stale stored address: laneLive re-finds the terminal through hc label filters
+    const stale = team.lanes.find((l) => l.lane === 'api');
+    stale.terminal = 't999';
+    fs.writeFileSync(teamFile, JSON.stringify(team, null, 2));
+    r = runCli(['status', '--wt-root', wtRoot, '--json'], { env });
+    assert.equal(r.status, 0, r.stderr);
+    const found = JSON.parse(r.stdout).lanes.find((l) => l.lane === 'api');
+    assert.equal(found.terminal, apiAddr, 'label fallback should recover the live terminal address');
+    assert.equal(found.status, 'idle');
+
+    // assign records the task baseline commit and sends the task through hc
+    const taskFile = path.join(tmp, 'task.md');
+    fs.writeFileSync(taskFile, 'Goal: edit readme\nOwn: README.md\nDone when: node -e "process.exit(0)"\n');
+    r = runCli(['assign', 'api', taskFile, '--wt-root', wtRoot], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    const apiLane = team.lanes.find((l) => l.lane === 'api');
+    assert.match(apiLane.taskMeta.baseCommit, /^[0-9a-f]{40}$/);
+    assert.equal(apiLane.terminal, apiAddr, 'assign should heal the stale address');
+    let msg = readState().messages.slice(-1)[0];
+    assert.equal(msg.terminal, apiAddr);
+    assert.match(msg.text, /^\[from:lead\] TASK demo-api-1/);
+    assert.match(msg.text, /Own: README\.md/);
+    assert.equal(msg.force, false);
+
+    // answering a blocked worker must pass --force to hc (the stub refuses otherwise)
+    const st1 = readState();
+    st1.terminals.find((t) => t.address === apiAddr).status = 'blocked';
+    writeState(st1);
+    r = runCli(['send', 'api', 'here is the answer', '--wt-root', wtRoot], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    msg = readState().messages.slice(-1)[0];
+    assert.equal(msg.force, true);
+    assert.match(msg.text, /\[from:lead\] here is the answer/);
+    const st2 = readState();
+    st2.terminals.find((t) => t.address === apiAddr).status = 'idle';
+    writeState(st2);
+
+    // wait all waits on every lane one by one
+    r = runCli(['wait', 'all', '--timeout', '5', '--wt-root', wtRoot], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.match(r.stdout, /\[api\]/);
+    assert.match(r.stdout, /\[tests\]/);
+
+    // gated workflow: assign sends PROPOSAL ONLY, approve releases implementation
+    r = runCli(['up', '--name', 'Gated', '--repo', repo, '--lanes', 'api', '--workflow', 'gated', '--wt-root', wtRoot2, '--ui', 'hc'], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    r = runCli(['assign', 'api', taskFile, '--wt-root', wtRoot2], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    msg = readState().messages.slice(-1)[0];
+    assert.match(msg.text, /PROPOSAL ONLY/);
+    const teamFile2 = path.join(wtRoot2, 'team.json');
+    const gated = JSON.parse(fs.readFileSync(teamFile2, 'utf8'));
+    const gid = gated.lanes[0].latestTask;
+    fs.writeFileSync(path.join(wtRoot2, 'proposals', gid + '.md'), '# Proposal\n- approach\n');
+    fs.writeFileSync(path.join(wtRoot2, 'reports', gid + '.md'), '# report\n\nRESULT: PASS\nUNVERIFIED: none\n\nSTATUS: done — proposal ready\n');
+    r = runCli(['approve', 'api', '--wt-root', wtRoot2], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    msg = readState().messages.slice(-1)[0];
+    assert.match(msg.text, /\[from:lead\] APPROVED/);
+    assert.equal(JSON.parse(fs.readFileSync(teamFile2, 'utf8')).lanes[0].stage, 'implement');
+
+    // recover relaunches a dead worker in the same worktree/space
+    const st3 = readState();
+    st3.terminals = st3.terminals.filter((t) => t.name !== 'demo-api');
+    writeState(st3);
+    r = runCli(['recover', '--wt-root', wtRoot, '--ui', 'hc'], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    team = JSON.parse(fs.readFileSync(teamFile, 'utf8'));
+    assert.notEqual(team.lanes.find((l) => l.lane === 'api').terminal, apiAddr);
+    assert.ok(readState().terminals.some((t) => t.name === 'demo-api'));
+
+    // down kills the workers via hc
+    r = runCli(['down', '--wt-root', wtRoot], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.ok(!readState().terminals.some((t) => t.name === 'demo-api' || t.name === 'demo-tests'));
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
 });

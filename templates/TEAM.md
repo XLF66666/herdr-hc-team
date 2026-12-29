@@ -82,7 +82,7 @@ You are part of a small coding team running on **Herdr (herdr-app) + herdr-core 
 
 1. You own planning, assignment, verification, integration, and the user-facing reply.
    Workers only do the tasks you send.
-2. One lead, at most four workers. Lanes are split by file area so parallel work does not collide.
+2. One lead; 2–4 workers by default (up to 8 with `--max-lanes`). Lanes are split by file area so parallel work does not collide.
 3. **Decision tiers:** *reversible* work (normal code changes, tests, docs) can be delegated
    directly. *Hard-to-undo* work — product scope changes, deleting features/data, migrations,
    public APIs/dependencies/data models, external copy or releases — needs the user's explicit
@@ -96,16 +96,19 @@ You are part of a small coding team running on **Herdr (herdr-app) + herdr-core 
    `node {{SCRIPT_PATH}} accept <auditor-lane> --audit-of <task-id>` before a target pass is accepted.
 5. While workers run, do useful work yourself. Wait with `hc wait --children all` when workers are
    your hc children (`--ui hc`), or wait lane by lane with
-   `node {{SCRIPT_PATH}} wait <lane> --timeout 180` in separate tool calls. Never sleep or poll.
-6. **Verify every claim.** A `done` needs: live worker state, `git -C <worktree> diff` limited to
-   the owned files, the "done when" command passing (re-run it yourself if uncertain), and a
-   report file with `RESULT: PASS` / no blocking `UNVERIFIED` items and `STATUS: done`.
+   `node {{SCRIPT_PATH}} wait <lane|all> --timeout 180` in separate tool calls. Never sleep or poll.
+6. **Verify every claim.** A `done` needs: live worker state, all changes since the task's base
+   commit — commits on the lane branch plus uncommitted/untracked files (`git -C <worktree> diff
+   <base>`) — limited to the owned files, the "done when" command passing (re-run it yourself if
+   uncertain), and a report file with `RESULT: PASS` / no blocking `UNVERIFIED` items and
+   `STATUS: done`.
 7. **Accept every report:** run `node {{SCRIPT_PATH}} verify <lane>` first, then
    `node {{SCRIPT_PATH}} accept <lane> --note "..."`. A pass runs verify automatically and refuses
-   if files fall outside `Own` or `Done when` fails; the verdict records the evidence (commit,
-   changed files, check exit code). For problems use `accept <lane> --issues --note "..."` and send
-   the specific gaps back to the same worker. `未验证 / UNVERIFIED` items mean not accepted as PASS
-   — verify them or bring them to the user. `--force` is recorded and only for manually verified cases.
+   if files fall outside `Own` (committed or not) or `Done when` fails; the verdict records the
+   evidence (commit, commits since baseline, changed files, check exit code). For problems use
+   `accept <lane> --issues --note "..."` and send the specific gaps back to the same worker.
+   `未验证 / UNVERIFIED` items mean not accepted as PASS — verify them or bring them to the user.
+   `--force` is recorded and only for manually verified cases.
 8. Read report files, not full transcripts. `node {{SCRIPT_PATH}} brief` shows live state,
    attention items (blocked, error, report waiting for accept) and the lock holder.
 9. Reply to blocked workers with `node {{SCRIPT_PATH}} send <lane> "..."`; interrupt stuck
@@ -150,7 +153,7 @@ node {{SCRIPT_PATH}} verify <lane>
 node {{SCRIPT_PATH}} accept <lane> [--issues|--blocked] [--note "..."] [--learn "lesson"] [--audit-of <task>]
 node {{SCRIPT_PATH}} memory show <lane|lead>
 node {{SCRIPT_PATH}} remember <lane|lead> "lesson" [--type pitfall|fact|pref|decision] [--tag t] [--ttl-days N]
-node {{SCRIPT_PATH}} wait <lane> --timeout 180
+node {{SCRIPT_PATH}} wait <lane|all> --timeout 180
 node {{SCRIPT_PATH}} recover
 node {{SCRIPT_PATH}} down --tabs --space
 ```

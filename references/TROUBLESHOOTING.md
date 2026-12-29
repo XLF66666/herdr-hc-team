@@ -1,5 +1,25 @@
 # Troubleshooting
 
+Find your symptom in the table, then read that section.
+
+| Symptom / error | Section |
+|---|---|
+| `hc` missing, wrong binary, no `HC_TERMINAL_ID` | [`hc` not found / wrong binary](#hc-not-found--wrong-binary) |
+| Tab opens but the worker never turns `idle`, dialog on screen | [Worker tab opens but never becomes `idle`](#worker-tab-opens-but-never-becomes-idle) |
+| Status shows `unknown` (AtomCode / no OSC 7501) | [Worker state is `unknown`](#worker-state-is-unknown-no-status) |
+| `pending proposal`, `approve` refused, proposal missing | [Gated workflow errors](#gated-workflow-assign-approve-or-pending-proposal-errors) |
+| `AUDIT: PASS` missing, hard-to-undo needs auditor | [Audit gate errors](#audit-gate-errors-auditor--hard-to-undo) |
+| `worker is busy` on `assign` | [`assign` refuses: worker is busy](#assign-refuses-worker-is-busy) |
+| `git worktree add` fails, branch exists | [`git worktree add` fails](#git-worktree-add-fails) |
+| Team space/tab disappeared | [Space/tab not visible](#spacetab-not-visible) |
+| `wait` hangs or times out | [Waiting hangs or returns early](#waiting-hangs-or-returns-early) |
+| Lock held but nothing running | [Lock says held but nothing runs](#lock-says-held-but-nothing-runs) |
+| `doctor` capability failures | [`doctor` reports hc capability failures](#doctor-reports-hc-capability-failures) |
+| `verify` fails / `accept` refuses a pass | [`verify` fails or `accept` refuses a pass](#verify-fails-or-accept-refuses-a-pass) |
+| Memory refused / not injected | [Memory refused or not injected](#memory-refused-or-not-injected) |
+| Lane limit, stats, backend | [Lane limit / stats / backend](#lane-limit--stats--backend) |
+| `down`, leftover tabs/worktrees | [`down` / cleanup](#down--cleanup) |
+
 ## `hc` not found / wrong binary
 
 - `team.mjs doctor` tells you if `hc` or `herdr-app` is missing.
@@ -99,21 +119,31 @@
   if it still fails, update `hc` (the skill needs the JSON `ls` shape with `terminals[].address`
   and `terminals[].state`).
 - `hc --help lacks: wait, send, label`: your `hc` is older than this skill expects; update
-  herdr-core or point `HC_BIN` at the current binary.
+  herdr-core or point `HC_BIN` at the current binary. `HC_BIN` / `HERDR_APP_BIN` may also point to
+  a `.js` / `.mjs` Node script (run with the current Node binary) — used by the test suite's fake
+  backends; avoid relying on it for real work.
+- `send` to a `blocked` worker is allowed: `team.mjs send` passes `--force` to `hc send` itself
+  when the worker state is `blocked`; `assign --force` / `approve --force` do the same.
 - `herdr-app` or `git repo` warnings/failures: pass the repo path (`doctor E:\proj`); app checks are
   optional when launching with `--ui hc`.
 
 ## `verify` fails or `accept` refuses a pass
 
-- `changes outside Own: ...`: the worker edited files not listed in the task's `Own`. Either send
-  it back to revert/move the change (preferred) or, if the task file's `Own` was wrong, update the
-  task metadata and re-verify; `accept --issues` records the problem.
+- `changes outside Own: ...`: the worker edited files not listed in the task's `Own` — this
+  includes files it already **committed** on the lane branch (verify diffs from the task's base
+  commit, plus the working tree and untracked files). Either send it back to revert/move the
+  change (preferred) or, if the task file's `Own` was wrong, update the task metadata and
+  re-verify; `accept --issues` records the problem. `verify --json` shows `baseline`, `commits`
+  (commits since baseline) and `changedFiles` for inspection.
 - `Done when failed (exit N): ...`: rerun `verify <lane> --json` to see the command and output
   tail; fix the code or the task's `Done when` command. A timeout means the check is too slow —
-  pass `--timeout 600` or make the check narrower.
-- `task has no Own list / no runnable Done when command — check skipped`: the task was written
-  without a machine-checkable field (or assigned before v0.3). Update the task template so future
-  tasks include `Own:` and `Done when:`; use `--force --note "..."` only when you checked manually.
+  pass `--timeout 600` or make the check narrower. `Done when` runs through the system shell
+  (cmd.exe on Windows, `sh` on Unix): keep it cross-shell or use `node -e "..."`.
+- `heavy-job lock is busy ...`: the task's `Done when` was wrapped in `lock run`; verify takes the
+  same lock, so another lane's build/test is still running. Wait for it to finish and rerun verify.
+- `task has no task metadata (Own / Done when) ...`: the lane has no stored task metadata (assigned
+  before the fields existed, or `team.json` was edited by hand). Assign the task again, or use
+  `--force --note "..."` only after checking the worktree yourself.
 - `--force` is recorded as `forced: true` in the verdict evidence — use it sparingly and say why.
 
 ## `accept` refuses a pass
@@ -131,10 +161,12 @@
 - Memory caps apply per owner; run `memory list` and `memory forget <owner> <n>` to free room.
   Expired entries (`@expires` passed) are ignored on injection and removed by `memory prune`.
 - With more than 12 active entries only the most relevant (task/lane words, tags, `pref` and
-  `decision`) are injected; `memory show <owner>` displays entry counts and injection info.
+  `decision`) are injected; `memory list` shows active/expired counts per owner, and
+  `memory show <owner>` lists numbered entries with expired ones marked.
 - Roles/memory are injected on `up`/`recover`; restart or `recover` a live worker to refresh its
   bootstrap, or message it the lesson directly. `accept --learn "lesson"` saves a lesson only on a
-  pass (duplicates are skipped and noted in `verdict.learned`).
+  pass (duplicates are skipped and noted in `verdict.learned`); with `--issues` / `--blocked` it is
+  refused — use `remember` directly instead.
 
 ## Lane limit / stats / backend
 

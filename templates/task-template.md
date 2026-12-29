@@ -15,11 +15,13 @@ Done when: <one shell command that passes in your worktree; verify reruns it> (e
 Report: <repo>-team/reports/<task-id>.md — start with RESULT / UNVERIFIED, end with STATUS: done|blocked|failed — <one line>
 ```
 
-`Own` and `Done when` are machine-checked: `assign` stores them with the task, and
-`verify <lane>` (also run automatically by `accept <lane>` for a pass) fails if changed files fall
-outside `Own` or the `Done when` command exits non-zero. Paths may be files, directories, or globs
-(`tests/**`, `src/*.ts`). If a step really cannot be automated, say so in the task and use
-`accept --force --note "why checked manually"` after checking yourself.
+`Own` and `Done when` are machine-checked: `assign` stores them with the task (plus the base commit
+the lane branch starts from), and `verify <lane>` (also run automatically by `accept <lane>` for a
+pass) fails if changed files fall outside `Own` — committed on the lane branch or still in the
+worktree — or the `Done when` command exits non-zero. Paths may be files, directories, or globs
+(`tests/**`, `src/*.ts`). `Done when` runs through the system shell (cmd.exe on Windows, `sh` on
+Unix): keep it cross-shell or use `node -e "..."`. If a step really cannot be automated, say so in
+the task and use `accept --force --note "why checked manually"` after checking yourself.
 
 Good example:
 

@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const SKILL_DIR = path.resolve(path.dirname(SCRIPT), '..');
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const MAX_LANES = 4;
 const HARD_MAX_LANES = 8;
 export const ROLES = ['implementer', 'reviewer', 'tester', 'analyst', 'auditor'];
@@ -251,12 +251,18 @@ function repoTop(repo) {
   return path.resolve(r.stdout.trim());
 }
 
+/** Run HC_BIN / HERDR_APP_BIN. A .js/.mjs/.cjs path is run with this Node binary (used by tests and Node stubs). */
+function runBin(bin, args, o = {}) {
+  if (/\.(?:mjs|cjs|js)$/i.test(bin)) return exec(process.execPath, [bin, ...args], o);
+  return exec(bin, args, o);
+}
+
 function haveHc() {
-  return exec(HC, ['--version'], { timeout: 8000 }).ok;
+  return runBin(HC, ['--version'], { timeout: 8000 }).ok;
 }
 
 function hc(args, o = {}) {
-  return exec(HC, args, o);
+  return runBin(HC, args, o);
 }
 
 function hcJson(args, o = {}) {
@@ -283,7 +289,7 @@ function hcTerminals() {
 }
 
 function appLayout() {
-  const r = exec(APP, ['ls'], { timeout: 15000 });
+  const r = runBin(APP, ['ls'], { timeout: 15000 });
   if (!r.ok) return null;
   try {
     const j = JSON.parse(r.stdout);
@@ -299,7 +305,7 @@ function appDo(command, args) {
     if (v === undefined || v === null) continue;
     argv.push(`--${k}`, typeof v === 'string' ? v : JSON.stringify(v));
   }
-  const r = exec(APP, argv, { timeout: 60000 });
+  const r = runBin(APP, argv, { timeout: 60000 });
   if (!r.ok) {
     throw new Error(`herdr-app do ${command} failed: ${redact(r.stderr || r.stdout) || `exit ${r.status}`}`);
   }
@@ -325,8 +331,10 @@ const backend = {
   launch(mode, team, lane, opts) {
     return mode === 'app' ? appLaunchOne(team, lane, opts) : hcLaunchOne(team, lane, opts);
   },
-  send(addr, text, timeout = 90000) {
-    return hc(['send', addr, text], { timeout });
+  send(addr, text, opts = {}) {
+    // hc refuses sends to a blocked worker unless --force is passed.
+    const args = ['send', ...(opts.force ? ['--force'] : []), addr, text];
+    return hc(args, { timeout: opts.timeout || 90000 });
   },
   label(addr, labels) {
     return hc(['label', addr, ...labels], { timeout: 15000 });
@@ -410,10 +418,14 @@ function laneLive(team, lane, map) {
   if (!lane.terminal) return null;
   const live = map.get(lane.terminal);
   if (live) return live;
-  // fall back to a terminal carrying our labels (in case the address changed)
-  if (map) {
-    for (const t of map.values()) {
-      if (t.labels && t.labels.worker === lane.name && t.labels.team === team.prefix) return t;
+  // hc ls --json carries no labels, so re-find the terminal through hc's own label filter.
+  const r = hc(['ls', '--json', '--label', `team=${team.prefix}`, '--label', `worker=${lane.name}`], { timeout: 15000 });
+  if (r.ok) {
+    try {
+      const j = JSON.parse(r.stdout);
+      if (Array.isArray(j.terminals) && j.terminals.length) return j.terminals[0];
+    } catch {
+      /* ignore malformed lookup */
     }
   }
   return null;
@@ -571,8 +583,16 @@ function memoryEntries(text) {
     .filter((l) => /^- /.test(l));
 }
 
+/** Local calendar date YYYY-MM-DD (not UTC: UTC+8 early mornings used to fall on the previous day). */
+function ymdLocal(d = new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 function todayYmd() {
-  return new Date().toISOString().slice(0, 10);
+  return ymdLocal(new Date());
 }
 
 /** Parse one memory line: `- [YYYY-MM-DD] [type] text #tag @expires=YYYY-MM-DD` (type optional for old entries). */
@@ -648,7 +668,7 @@ function addMemory(team, who, text, opts = {}) {
   if (opts.ttlDays !== undefined && opts.ttlDays !== null && opts.ttlDays !== '') {
     const days = Number(opts.ttlDays);
     if (!Number.isInteger(days) || days < 1 || days > 3650) throw new UsageError('ttl-days must be an integer 1..3650');
-    expires = new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+    expires = ymdLocal(new Date(Date.now() + days * 86400000));
   }
   const paths = teamPaths(team.wtRoot);
   fs.mkdirSync(paths.memoryDir, { recursive: true });
@@ -942,11 +962,11 @@ Lead commands
                                 live state + latest report STATUS lines
   accept <lane> [--issues|--blocked] [--note "..."] [--learn "..."] [--audit-of <task>]
                                 record verdict on the terminal (pass reruns verify: scope + Done when; audit gate)
-  verify <lane> [--json]        check worktree: changed files, Own scope, rerun Done when command
+  verify <lane> [--json]        check worktree: changed files vs task base + working tree, Own scope, rerun Done when
   remember <lane|lead> "..." [--type pref|fact|pitfall|decision] [--tag t] [--ttl-days N]
                                 save a long-term lesson (secrets refused, deduped, capped)
   memory show|list|forget|prune inspect/retire expired memory
-  wait <lane> [--timeout S]     wait on one worker with hc wait
+  wait <lane|all> [--timeout S] wait on one worker (or every live lane with "all") using hc wait
   recover [--ui auto|app|hc]    relaunch dead workers in the same worktrees (alias: revive)
   down [--tabs] [--space]       kill worker terminals (worktrees stay)
   lock <status|acquire|release|break|run> ...   shared heavy-job lock
@@ -1378,7 +1398,9 @@ function verifyLane(team, lane, opts = {}) {
     ok: true,
     worker: lane.name,
     worktree: lane.worktree,
+    baseline: null,
     commit: null,
+    commits: [],
     changedFiles: [],
     diffStat: '',
     scope: null,
@@ -1404,14 +1426,45 @@ function verifyLane(team, lane, opts = {}) {
   const head = gitMaybe(['-C', lane.worktree, 'rev-parse', 'HEAD']);
   if (head.ok) evidence.commit = head.stdout.trim();
 
+  // Evidence covers committed work (lane branch vs the task's base commit) AND the
+  // working tree. `git status` / `diff HEAD` alone let a committing worker hide
+  // out-of-scope files.
+  let baseline = meta && meta.baseCommit ? meta.baseCommit : null;
+  if (!baseline) {
+    // Resolve team.base in the main repo (in the worktree "HEAD" would mean the lane branch itself).
+    const br = gitMaybe(['-C', team.repo, 'rev-parse', '--verify', '--quiet', `${team.base || 'HEAD'}^{commit}`]);
+    if (br.ok && br.stdout.trim()) {
+      const baseSha = br.stdout.trim();
+      const mb = gitMaybe(['-C', lane.worktree, 'merge-base', baseSha, 'HEAD']);
+      baseline = mb.ok && mb.stdout.trim() ? mb.stdout.trim() : baseSha;
+    } else if (evidence.commit) {
+      baseline = evidence.commit;
+    }
+  }
+  evidence.baseline = baseline;
+
   const wf = worktreeFiles(lane.worktree);
   if (!wf.ok) evidence.problems.push(`git status failed in ${lane.worktree}: ${wf.error}`);
-  else evidence.changedFiles = wf.files;
-  const ds = gitMaybe(['-C', lane.worktree, 'diff', '--stat', 'HEAD']);
+  const changed = new Set(wf.ok ? wf.files : []);
+  if (baseline) {
+    const d = gitMaybe(['-C', lane.worktree, 'diff', '--name-only', '--no-renames', baseline]);
+    if (d.ok) {
+      for (const line of d.stdout.split(/\r?\n/)) {
+        const f = line.trim().replace(/\\/g, '/');
+        if (f) changed.add(f);
+      }
+    } else {
+      evidence.problems.push(`git diff against baseline ${baseline.slice(0, 7)} failed: ${redact(d.stderr || d.stdout)}`);
+    }
+    const lg = gitMaybe(['-C', lane.worktree, 'log', '--format=%h %s', `${baseline}..HEAD`]);
+    if (lg.ok) evidence.commits = lg.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  }
+  evidence.changedFiles = [...changed].sort();
+  const ds = gitMaybe(['-C', lane.worktree, 'diff', '--stat', baseline || 'HEAD']);
   evidence.diffStat = ds.ok ? ds.stdout.trim() : '';
 
   if (!meta) {
-    evidence.notes.push('no task metadata (assigned before v0.3) — Own scope and Done when check skipped');
+    evidence.problems.push('task has no task metadata (Own / Done when) — assign the task again, or use --force after checking by hand');
   } else {
     const role = lane.role || DEFAULT_ROLE;
     if (meta.own && meta.own.length) {
@@ -1425,36 +1478,64 @@ function verifyLane(team, lane, opts = {}) {
     } else {
       evidence.notes.push('task has no Own list — scope check skipped');
     }
-    const cmd = normalizeCheckCommand(meta.doneWhen);
+    const rawCmd = String(meta.doneWhen || '');
+    const cmd = normalizeCheckCommand(rawCmd);
     if (!cmd) {
       evidence.notes.push('task has no runnable Done when command — check skipped');
     } else {
-      const timeoutMs = opts.timeoutSec ? Number(opts.timeoutSec) * 1000 : VERIFY_TIMEOUT_MS;
-      const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : VERIFY_TIMEOUT_MS;
-      const r = spawnSync(cmd, {
-        cwd: lane.worktree,
-        shell: true,
-        encoding: 'utf8',
-        timeout,
-        windowsHide: true,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-      const out = `${r.stdout || ''}${r.stderr || ''}`.trim();
-      const exitCode = r.error ? (r.error.code === 'ETIMEDOUT' ? 124 : 127) : r.status ?? 1;
-      const ok = !r.error && r.status === 0;
-      evidence.check = {
-        command: cmd,
-        exitCode,
-        ok,
-        timedOut: !!(r.error && r.error.code === 'ETIMEDOUT'),
-        outputTail: out.slice(-800),
-      };
-      if (!ok) {
-        evidence.problems.push(
-          r.error && r.error.code === 'ETIMEDOUT'
-            ? `Done when timed out after ${Math.round(timeout / 1000)}s: ${cmd}`
-            : `Done when failed (exit ${exitCode}): ${cmd}`
-        );
+      // If the task wraps its check in the heavy-job lock, verify takes the lock too
+      // instead of running the same heavy command beside another lane.
+      const lockWrapped =
+        /(?:^|\s)lock\s+run\s+--owner\s+\S+\s+--\s+/i.test(rawCmd) ||
+        /team\.mjs["']?\s+lock\s+run\s+--owner\s+\S+\s+--\s+/i.test(rawCmd);
+      let lockPaths = null;
+      if (lockWrapped) {
+        lockPaths = teamPaths(team.wtRoot);
+        try {
+          acquireLock(lockPaths, 'lead', cmd);
+        } catch (e) {
+          if (e instanceof UsageError) {
+            evidence.problems.push(`heavy-job lock is busy (${e.message}) — retry verify after the running job finishes`);
+            lockPaths = null;
+          } else {
+            throw e;
+          }
+        }
+      }
+      if (!lockWrapped || lockPaths) {
+        const timeoutMs = opts.timeoutSec ? Number(opts.timeoutSec) * 1000 : VERIFY_TIMEOUT_MS;
+        const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : VERIFY_TIMEOUT_MS;
+        let r;
+        try {
+          r = spawnSync(cmd, {
+            cwd: lane.worktree,
+            shell: true,
+            encoding: 'utf8',
+            timeout,
+            windowsHide: true,
+            maxBuffer: 16 * 1024 * 1024,
+          });
+        } finally {
+          if (lockPaths) releaseLock(lockPaths, 'lead', true);
+        }
+        const out = `${r.stdout || ''}${r.stderr || ''}`.trim();
+        const exitCode = r.error ? (r.error.code === 'ETIMEDOUT' ? 124 : 127) : r.status ?? 1;
+        const ok = !r.error && r.status === 0;
+        evidence.check = {
+          command: cmd,
+          exitCode,
+          ok,
+          locked: lockWrapped,
+          timedOut: !!(r.error && r.error.code === 'ETIMEDOUT'),
+          outputTail: out.slice(-800),
+        };
+        if (!ok) {
+          evidence.problems.push(
+            r.error && r.error.code === 'ETIMEDOUT'
+              ? `Done when timed out after ${Math.round(timeout / 1000)}s: ${cmd}`
+              : `Done when failed (exit ${exitCode}): ${cmd}`
+          );
+        }
       }
     }
   }
@@ -1465,6 +1546,9 @@ function verifyLane(team, lane, opts = {}) {
 function printVerify(ev) {
   console.log(`verify ${ev.lane}${ev.task ? ` (${ev.task})` : ''} — ${ev.ok ? 'OK' : 'FAILED'}`);
   if (ev.commit) console.log(`commit: ${ev.commit}`);
+  if (ev.baseline) {
+    console.log(`baseline: ${ev.baseline.slice(0, 7)} (${ev.commits.length} commit(s) since baseline${ev.commits.length ? `: ${ev.commits.join('; ')}` : ''})`);
+  }
   console.log(`changed files (${ev.changedFiles.length}): ${ev.changedFiles.join(', ') || '(none)'}`);
   if (ev.scope) {
     console.log(
@@ -1530,6 +1614,13 @@ function cmdAssign(argv) {
   }
   const taskMeta = parseTask(body);
   if (taskMeta.decisionLevel === 'hard-to-undo') taskMeta.requiresAudit = true;
+  // Record the commit the lane branch starts from, so verify can diff committed work too.
+  const baseRef = gitMaybe(['-C', lane.worktree || team.repo, 'rev-parse', 'HEAD']);
+  if (baseRef.ok && baseRef.stdout.trim()) taskMeta.baseCommit = baseRef.stdout.trim();
+  else {
+    const baseRepo = gitMaybe(['-C', team.repo, 'rev-parse', '--verify', '--quiet', `${team.base || 'HEAD'}^{commit}`]);
+    if (baseRepo.ok && baseRepo.stdout.trim()) taskMeta.baseCommit = baseRepo.stdout.trim();
+  }
   const id = nextTask(team, laneName);
   const reportPath = path.join(paths.reportsDir, `${id}.md`);
   if (!/^\[from:lead\]/m.test(body)) body = `[from:lead] TASK ${id}\n${body}`;
@@ -1575,7 +1666,7 @@ function cmdAssign(argv) {
       `worker ${lane.name} is ${st} — wait for its report, or answer with "send ${lane.lane} \\"...\\"" (use --force only after reading its screen)`
     );
   }
-  const r = backend.send(live.address, payload);
+  const r = backend.send(live.address, payload, { force: !!opts.force || st === 'blocked' });
   if (!r.ok) {
     throw new Error(`hc send failed: ${redact(r.stderr || r.stdout)}`);
   }
@@ -1653,7 +1744,7 @@ send "[from:lead] APPROVED <task-id>" so the worker implements the archived task
     `Read the full original task at ${lane.taskFile} and implement it now in your worktree (do not edit the proposal).`,
     `Keep changes inside Own, run the Done when command, and write the implementation report to ${reportFile} (replacing the old proposal report) with RESULT / UNVERIFIED and STATUS.`,
   ].join('\n');
-  const r = backend.send(live.address, msg);
+  const r = backend.send(live.address, msg, { force: !!opts.force });
   if (!r.ok) throw new Error(`hc send failed: ${redact(r.stderr || r.stdout)}`);
   lane.terminal = live.address;
   lane.stage = 'implement';
@@ -1691,8 +1782,8 @@ function cmdAccept(argv) {
   --issues     record that the report has problems (send the gaps back to the worker)
   --blocked    record that the lane is blocked on a decision/credential
   --timeout S  timeout for the Done when command (default 180s)
-  --learn      save one durable lesson to the lane's memory after accepting (duplicates are skipped);
-               --learn-type / --learn-tag / --learn-days N control its type, tags and expiry
+  --learn      save one durable lesson to the lane's memory after accepting a PASS (duplicates are skipped);
+               not allowed with --issues/--blocked (use "remember" instead); --learn-type / --learn-tag / --learn-days N control its type, tags and expiry
   --audit-of   auditor lanes only: task id being audited (or put "Audit of: <id>" in the task);
                a pass requires "AUDIT: PASS" in the report and records the approval for that task
   --force      bypass report / verify / audit failures (recorded as forced in the verdict)`);
@@ -1760,6 +1851,9 @@ function cmdAccept(argv) {
   }
   let learned = null;
   if (opts.learn) {
+    if (result !== 'pass') {
+      throw new UsageError('--learn is only allowed when accepting a pass — save the lesson with "remember" instead');
+    }
     try {
       learned = addMemory(team, lane.lane, opts.learn, {
         type: opts.learnType,
@@ -2007,14 +2101,14 @@ function cmdBrief(argv) {
 }
 
 function cmdSend(argv) {
-  const { opts, positional } = parseArgs(argv, { bools: ['force'] });
+  const { opts, positional, rest } = parseArgs(argv, { values: ['wt-root'], bools: ['force'], dashDash: true });
   if (opts.help || positional.length < 2) {
-    console.log('Usage: node team.mjs send <lane> <message...> [--force]');
+    console.log('Usage: node team.mjs send <lane> <message...> [--force] [--wt-root <dir>]');
     return;
   }
-  const team = loadTeam(findTeamRoot(process.cwd()));
+  const team = loadTeam(opts.wtRoot || findTeamRoot(process.cwd()));
   const lane = laneByName(team, positional[0]);
-  let msg = positional.slice(1).join(' ').trim();
+  let msg = [...positional.slice(1), ...(rest || [])].join(' ').trim();
   if (!msg) throw new UsageError('message is empty');
   if (!msg.startsWith('[from:')) msg = `[from:lead] ${msg}`;
   const map = liveMap();
@@ -2024,7 +2118,9 @@ function cmdSend(argv) {
   if (!opts.force && st === 'working') {
     throw new UsageError(`worker ${lane.name} is working — wait for its report (or --force to queue this message)`);
   }
-  const r = backend.send(live.address, msg);
+  // hc refuses sends to a blocked worker unless --force: the lead answering a blocked
+  // worker is the intended flow, so pass it through.
+  const r = backend.send(live.address, msg, { force: !!opts.force || st === 'blocked' });
   if (!r.ok) throw new Error(`hc send failed: ${redact(r.stderr || r.stdout)}`);
   console.log(`sent to ${lane.lane} (${live.address})`);
 }
@@ -2059,21 +2155,35 @@ function cmdCollect(argv) {
 }
 
 function cmdWait(argv) {
-  const { opts, positional } = parseArgs(argv, { values: ['timeout'], bools: [] });
+  const { opts, positional } = parseArgs(argv, { values: ['timeout', 'wt-root'], bools: [] });
   if (opts.help || !positional[0]) {
-    console.log('Usage: node team.mjs wait <lane> [--timeout 180]');
-    console.log('For multiple hc-run workers under one lead, prefer: hc wait --children all');
+    console.log('Usage: node team.mjs wait <lane|all> [--timeout 180] [--wt-root <dir>]');
+    console.log('For hc-run workers that are children of the lead, prefer: hc wait --children all');
     return;
   }
-  const team = loadTeam(findTeamRoot(process.cwd()));
-  const lane = laneByName(team, positional[0]);
-  const map = liveMap();
-  const live = laneLive(team, lane, map);
-  if (!live) throw new UsageError(`worker ${lane.name} is not live`);
-  const r = backend.wait(live.address, opts.timeout || 180);
-  const text = redact(r.stdout || r.stderr);
-  console.log(text || (r.ok ? 'wait returned' : `wait failed (exit ${r.status})`));
-  if (!r.ok) process.exitCode = 1;
+  const team = loadTeam(opts.wtRoot || findTeamRoot(process.cwd()));
+  const timeout = opts.timeout || 180;
+  const targets =
+    positional[0] === 'all'
+      ? team.lanes.filter((l) => positional.length === 1 || positional.slice(1).includes(l.lane))
+      : [laneByName(team, positional[0])];
+  if (!targets.length) throw new UsageError('no lanes to wait for');
+  let failed = false;
+  for (const lane of targets) {
+    const map = liveMap();
+    const live = laneLive(team, lane, map);
+    if (!live) {
+      console.log(`${targets.length > 1 ? `[${lane.lane}] ` : ''}not live (run "recover" first)`);
+      failed = true;
+      continue;
+    }
+    const r = backend.wait(live.address, timeout);
+    const text = redact(r.stdout || r.stderr);
+    const line = text || (r.ok ? 'wait returned' : `wait failed (exit ${r.status})`);
+    console.log(targets.length > 1 ? `[${lane.lane}] ${line}` : line);
+    if (!r.ok) failed = true;
+  }
+  if (failed) process.exitCode = 1;
 }
 
 function cmdRecover(argv) {
@@ -2124,7 +2234,7 @@ function cmdDown(argv) {
     const tabAlive = !!(before && lane.tab && before.spaces.some((s) => s.tabs.some((t) => t.id === lane.tab)));
     if (opts.tabs && tabAlive) {
       // Closing the tab ends its terminal and removes the tab cleanly.
-      const r = exec(APP, ['do', 'tab.close', '--id', lane.tab, '--confirmed', 'true'], { timeout: 15000 });
+      const r = runBin(APP, ['do', 'tab.close', '--id', lane.tab, '--confirmed', 'true'], { timeout: 15000 });
       if (r.ok) killed.push(`${lane.lane}:${live ? live.address : lane.tab}`);
       else {
         console.error(`tab.close failed for ${lane.lane}: ${redact(r.stderr || r.stdout)}`);
@@ -2140,7 +2250,7 @@ function cmdDown(argv) {
   const after = appLayout();
   const spaceAlive = !!(after && team.space && after.spaces.some((s) => s.id === team.space));
   if (opts.space && spaceAlive) {
-    const r = exec(APP, ['do', 'space.close', '--id', team.space, '--confirmed', 'true'], { timeout: 15000 });
+    const r = runBin(APP, ['do', 'space.close', '--id', team.space, '--confirmed', 'true'], { timeout: 15000 });
     if (r.ok) team.space = null;
     else console.error(`space.close failed: ${redact(r.stderr || r.stdout)}`);
   } else if (!spaceAlive) {
@@ -2171,7 +2281,7 @@ function cmdLock(argv) {
 
   status
   acquire --owner <lane>
-  release --owner <lane> [--force]
+  release --owner <lane> [--force]   (--owner is required unless --force)
   break
   run --owner <lane> -- <command...>
 
@@ -2193,6 +2303,9 @@ Shared heavy-job lock in <wt-root>/lock.json. Use "run" from any lane.`);
     return;
   }
   if (action === 'release') {
+    if (!opts.owner && !opts.force) {
+      throw new UsageError('release needs --owner <lane> (or --force to clear any lock)');
+    }
     releaseLock(paths, opts.owner, opts.force);
     console.log(`lock released${opts.owner ? ` by ${opts.owner}` : ''}`);
     return;
@@ -2305,7 +2418,7 @@ function cmdInfo(argv) {
 
 function appVersion() {
   for (const args of [['--version'], ['version']]) {
-    const r = exec(APP, args, { timeout: 8000 });
+    const r = runBin(APP, args, { timeout: 8000 });
     if (r.ok) {
       const line = (r.stdout || r.stderr).trim().split(/\r?\n/)[0];
       if (line) return line;
@@ -2692,7 +2805,7 @@ JSON/flag capabilities team.mjs depends on, with an actionable hint when somethi
   const g = exec('git', ['--version']);
   checks.push(['git', g.ok, g.ok ? g.stdout.trim() : 'missing', true]);
 
-  const h = exec(HC, ['--version'], { timeout: 8000 });
+  const h = runBin(HC, ['--version'], { timeout: 8000 });
   checks.push([
     'hc (herdr-core)',
     h.ok,

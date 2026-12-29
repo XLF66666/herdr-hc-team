@@ -1,277 +1,270 @@
+<div align="center">
+
 # herdr-hc-team
 
-A native multi-agent **team skill for the new Herdr desktop app (`herdr-app`) + herdr-core (`hc`)**.
-One lead orchestrator, 2–4 role-tagged workers (`implementer` / `reviewer` / `tester` / `analyst` /
-`auditor`; configurable up to 8) — each in its own git worktree and its own Herdr tab — with a tiny
-task protocol, typed persistent per-worker memory, optional gated workflow (proposal → approve),
-verdict-based acceptance with automatic `verify`, an independent audit gate for hard-to-undo
-tasks, a capability-probing `doctor`, AtomCode OSC 7501 hook installer, a heavy-job lock, a `brief`
-attention summary, and one-command recovery. Inspired by
-[singlebase-us/crew](https://github.com/singlebase-us/crew)'s
-long-lived employees, but zero-dependency and native to `herdr-app + hc`.
+**给新版 Herdr（`herdr-app` + `hc`）用的多 Agent 团队 Skill**
 
-Unlike most existing `herdr-team` / `herdr-orchestration` skills, it does **not** depend on the
-legacy `herdr` CLI, `HERDR_ENV=1`, bash, `jq`, or Python. It runs on **Windows, macOS, and Linux**
-with only Node.js 18+, git, and `hc`.
+一个主控（lead）+ 2–4 个带角色的 worker，各自独立 worktree / 分支 / 标签页。
+任务 5 行，回报 3 行，**验收看证据，不听“做完了”**。
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![CI](https://img.shields.io/badge/CI-Windows%20%2B%20Ubuntu-blue)](.github/workflows/ci.yml)
+[![version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
+[![node](https://img.shields.io/badge/node-%E2%89%A518-3C873A)](package.json)
+[![tests](https://img.shields.io/badge/tests-18%20passing-brightgreen)](test/team.test.mjs)
+[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-## 中文简介
+**中文** · [English](README.en.md)
 
-专为**新版 Herdr 桌面版（herdr-app）+ herdr-core（hc）**写的多 agent 团队 skill：
-1 个主控（lead）+ 2~4 个带角色的 worker（implementer / reviewer / tester / analyst / auditor，
-可用 `--max-lanes` 放宽到 8），每个 worker 一个独立 git worktree、一个独立 Herdr 标签页；
-5 行任务书 + 一行式 `RESULT:` / `UNVERIFIED:` / `STATUS:` 回报；主控按 git diff 和测试命令验收；
-`verify` / `accept` 自动核验（改了 Own 以外的文件或 Done when 命令失败会拒绝 pass，结论记录
-commit、改动文件、命令退出码）；`doctor` 探测 hc / herdr-app 版本与 JSON 能力；
-可选 **gated 工作流**（先写 proposal，`approve` 后才允许改代码）；
-**hard-to-undo 任务必须经过独立 auditor 角色审计**（报告 `AUDIT: PASS`）；
-**长期记忆 v2**（`pref / fact / pitfall / decision` 分类、tag、TTL 过期、去重、按任务相关性注入，
-`accept --learn` 由 lead 审核后写入）；`remember` / `memory` 管理，自动拒绝密钥凭据；
-`brief` 一屏列出所有需处理项；**AtomCode 状态钩子一键安装** `hooks install atomcode`（Windows
-OSC 7501，解决状态 unknown）；后端 I/O 收在一层适配器（当前 herdr）；自带重任务锁；
-worker 掉线后 `recover` / `revive` 原地拉起；不依赖旧 `herdr` CLI / bash / jq / Python，
-Windows、macOS、Linux 通用。
+</div>
+
+---
+
+## 这是什么
+
+- **你只和 lead 对话。** lead 把工作按文件区域拆成几条 *lane*，每条 lane 交给一个专属 worker。
+- **每个 worker 有自己的地盘**：独立的 git worktree、分支 `team/<prefix>-<lane>`、Herdr 标签页、角色和长期记忆。
+- **成果必须过证据门禁**：改动范围、命令退出码、报告格式，缺一项就不算通过；结论会连同证据一起存入 `team.json`。
+
+只支持新栈：`herdr-core`（`hc`）+ `herdr-app`。不调用旧 `herdr` CLI，不需要 `HERDR_ENV=1`、bash、jq 或 Python；
+Windows、macOS、Linux 一套脚本跑到底。
+
+## 它解决什么问题
+
+| 常见翻车现场 | 这个 skill 的做法 |
+|---|---|
+| 几个 Agent 同时改同一个文件，冲突收场 | 一条 lane 一个 worktree + 分支 + 独占文件清单（`Own`），跨 lane 改动直接被拒 |
+| Agent 说“做完了”，其实测试没跑；或者 `git commit` 后偷偷夹带无关文件 | `verify` 按任务基线比对**已提交 + 未提交**的全部改动，并亲自重跑 `Done when` 命令 |
+| 改数据库、删接口这种操作被随手执行 | `hard-to-undo` 任务必须带用户确认原话，还要独立 `auditor` 出具 `AUDIT: PASS` 才能验收 |
+| 每次都要重新交代一遍踩过的坑 | 每个 worker 有类型化长期记忆（偏好 / 事实 / 踩坑 / 决策），启动时按当前任务相关性注入 |
+| 主控上下文被聊天记录撑爆 | 任务和报告都落盘成文件，`collect` 一行显示一个 lane 的状态 |
+
+## 工作流一张图
+
+```text
+你（用户）
+   │ 聊天
+   ▼
+Lead（主控 agent）── assign ──▶ worker: api     worktree + 分支 team/demo-api
+   │                          worker: ui      （reviewer，只读）
+   │                          worker: tests   （tester）
+   │                                │
+   │ ◀──── 报告 reports/<id>.md ────┘   首两行 RESULT / UNVERIFIED，末行 STATUS
+   │
+   ▼ verify → accept（证据门禁）
+   ├─ 变更文件 ⊆ Own（含已提交的）
+   ├─ Done when 命令 exit 0
+   └─ RESULT: PASS · UNVERIFIED: none · STATUS: done
+   │
+   ▼ 用户同意后由 lead 合并回主仓库
+```
+
+**lead 的标准循环**：规划 lane → `up` 启动 → 写任务 `assign` → 等回报 → `brief` / `collect` → `verify` → `accept` → （用户允许时）合并 → 用完 `down`。
+
+## 快速开始
+
+### 1. 环境要求
+
+- Node.js ≥ 18、git、`hc`（herdr-core，已在 PATH）
+- `herdr-app` 可选：窗口开着时每个 worker 一个可见标签页；没有窗口时自动退回 `hc run --bg`
+
+### 2. 安装为 Skill
 
 ```powershell
-git clone git@gitee.com:xie-linfeng-666/herdr-hc-team.git E:\herdr-hc-team
+# 方式 A：skills.sh CLI
+npx skills add E:\herdr-hc-team --skill herdr-hc-team -g -y
+
+# 方式 B：用 skillshare 统一管理（Windows 示例，目录联接）
+mklink /J "%APPDATA%\skillshare\skills\herdr-hc-team" "E:\herdr-hc-team"
+skillshare sync --no-tui
+```
+
+### 3. 第一次跑（5 条命令）
+
+```powershell
 cd E:\herdr-hc-team
+
 node scripts\team.mjs doctor
-node scripts\team.mjs up --name MyApp --repo <你的git仓库> --lanes api,ui:reviewer,tests:tester
-node scripts\team.mjs assign api <任务文件>
-node scripts\team.mjs collect
-node scripts\team.mjs verify api
-node scripts\team.mjs accept api --note "verify ok, diff reviewed"
-node scripts\team.mjs remember api "pytest -q always before reporting"
+# 检查 node / git / hc / herdr-app 和仓库，逐行 ok 或给出修复提示
+
+node scripts\team.mjs up --name Demo --repo E:\my-repo --lanes api,ui:reviewer,tests:tester
+# 创建 E:\my-repo-team\、三个 worktree，并在 Herdr 里开 "Demo team" 空间
+
+node scripts\team.mjs status
+# 看每个 lane 的实时状态：idle / working / blocked / offline
+
+node scripts\team.mjs assign api tasks\my-first-task.md
+# 把任务发给 api（任务写法见 templates/task-template.md）
+
 node scripts\team.mjs brief
+# 一屏列出需要你处理的事：谁卡住了、谁交报告了、谁等你 approve/accept
 ```
 
-安装给 agent 用：`npx skills add E:\herdr-hc-team --skill herdr-hc-team -g`（或把该目录放进
-skillshare 源目录后 `skillshare sync`）。
+之后：`collect` 看回报 → `verify api` → `accept api --note "verify ok, diff reviewed"`。
+用完 `node scripts\team.mjs down --tabs --space`。
 
-## Install
+> **也可以直接对 Agent 说**：“用 herdr-hc-team 在 `E:\proj` 开一个团队，lane 用 `api,tests`，把 `<任务>` 交给 `api`。”
+> 剩下的 lead 会按 `SKILL.md` 里的循环自己走。
 
-```bash
-git clone git@gitee.com:xie-linfeng-666/herdr-hc-team.git
-cd herdr-hc-team
+## 角色
 
-# install as a skill into your agents (skills.sh CLI)
-npx skills add . --skill herdr-hc-team -g -y
-
-# or: copy/junction this folder into your skillshare source and run skillshare sync
-# Windows example (junction, single source of truth):
-#   mklink /J "%APPDATA%\skillshare\skills\herdr-hc-team" "E:\herdr-hc-team"
-#   skillshare sync --no-tui
-```
-
-Verified with `npx skills add . --list` → finds exactly one skill: `herdr-hc-team`.
-
-Requirements: `hc` (herdr-core) on PATH, `git`, Node.js 18+. `herdr-app` on PATH is optional but
-recommended so every worker gets a visible tab in a dedicated space.
-
-## Why another team skill?
-
-| | Legacy team skills | **herdr-hc-team** |
+| 角色 | 适合做什么 | 写权限 |
 |---|---|---|
-| Runtime | old `herdr` CLI, `HERDR_ENV=1` | new `herdr-app` + `hc` |
-| Scripts | bash + jq + python | single Node.js file, zero deps |
-| OS | mostly macOS/Linux | Windows / macOS / Linux |
-| Worker isolation | varies | git worktree + branch per lane, always |
-| Acceptance | trust the worker's "done" | live hc state + git diff + check command + report |
-| Recovery | partial / manual | `recover` reattaches dead workers to the same worktree |
-| Context cost | lead often re-reads transcripts | 1-line status per report, report files stay on disk |
-| Agents | Claude-centric | any interactive CLI agent (`claude`, `atomcode`, `codex`, ...) |
+| `implementer`（默认） | 改代码、补测试、跑检查 | 仅 `Own` 列出的文件 |
+| `reviewer` | 审 diff，按 `file:line` 给意见 | 只写报告 |
+| `tester` | 跑测试和构建，贴真实命令与输出 | 只写报告（`Own` 列了测试文件才可改） |
+| `analyst` | 调研、给方案、拆实现步骤 | 只写报告（除非 `Own` 列了文件） |
+| `auditor` | 对 `hard-to-undo` 任务做独立审计，报告写 `AUDIT: PASS` | 只写报告 |
 
-## Quick start
+## 三种工作模式
 
-```bash
-# 1. check your machine
-node scripts/team.mjs doctor
+```text
+light（默认）  assign ─────────────────────────────────▶ 实现 ─▶ 报告 ─▶ verify ─▶ accept
 
-# 2. start a team (creates <repo>-team/, worktrees, TEAM.md, and a Herdr space "<Name> team")
-node scripts/team.mjs up --name Lab --repo E:\lab-platform --lanes api,ui,tests
+gated          assign ─▶ proposal ─▶ approve ─────────▶ 实现 ─▶ 报告 ─▶ verify ─▶ accept
+               （只写 proposals/<id>.md，不改代码）
 
-# 3. see everyone
-node scripts/team.mjs status
-
-# 4. give lane "api" a task (or pipe it: assign api -)
-node scripts/team.mjs assign api tasks/my-first-task.md
-
-# 5. collect reports (one STATUS line per lane; --full for the whole report)
-node scripts/team.mjs collect
-
-# 6. when the user says the team is done
-node scripts/team.mjs down --tabs --space
+hard-to-undo   assign（任务需带 User confirmation:）─▶ 实现 ─▶ auditor AUDIT: PASS ─▶ accept
 ```
 
-For the lead agent, just say: *"use the herdr-hc-team skill to start a team on E:\proj with lanes
-api,tests and give api this task: ..."*
+- **light**：直接分配，直接实现。适合大多数日常改动。
+- **gated**：`up --workflow gated`。每条任务先出方案，lead 看过 `proposals/<id>.md` 再 `approve` 才允许动代码。
+- **hard-to-undo**：删功能 / 删数据 / 迁移 / 公共接口或依赖 / 对外发布。任务里必须写
+  `Decision level: hard-to-undo` 和 `User confirmation: <原话 + 时间>`，`assign` 会拒绝缺确认的任务，
+  并要求独立 `auditor` lane 通过后才能验收。
 
-## What `up` creates
+## 验收：什么才算“做完”
 
-```
-<repo>-team/
-  TEAM.md                     team rulebook (generated; workers read this first)
-  TEAM.user.md                local rules preserved from hand-edited TEAM.md (optional, also read)
-  team.json                   lanes, branches, worktrees, terminal ids, Herdr space
-  tasks/QUEUE.md              the lead's queue
-  tasks/task-template.md      5-line task template
-  tasks/<task-id>.md          each assigned task, archived
-  reports/<task-id>.md        each worker's report (RESULT + UNVERIFIED + STATUS lines)
-  proposals/<task-id>.md      gated workflow proposals (written before any code edit)
-  memory/lead.md              lead's long-term memory
-  memory/<lane>.md            each worker's long-term memory (relevant entries injected on launch/recover)
-  lock.json                   heavy-job lock (one build/test at a time)
-  worktrees/<prefix>-<lane>/  git worktree on branch team/<prefix>-<lane>
-```
+| 门槛 | 检查什么 | 不过会怎样 |
+|---|---|---|
+| 报告 | `STATUS: done` 且 `UNVERIFIED: none`（或 `无`） | `accept` 拒绝 pass |
+| 范围 | 任务基线以来所有改动（**已提交 + 工作区 + 未跟踪**）⊆ `Own` | `verify` 失败并列出越界文件 |
+| 验证命令 | 在 worktree 里重跑 `Done when`，exit 0；带 `lock run` 时自动取锁 | `verify` 失败并输出退出码和输出尾部 |
+| 审计 | hard-to-undo：`auditor` 报告含 `AUDIT: PASS` 且已 `accept --audit-of` | 目标 lane 不能 accept pass |
 
-Everything lives outside the repo, so the main checkout never gets dirty. Each worker's changes
-stay on its own branch until the lead (with the user's approval) integrates them.
+worker 报告长这样：
 
-## Task protocol in 5 lines
+```md
+RESULT: PASS
+UNVERIFIED: none
 
-```
-[from:lead] TASK <id>
-Goal:     one sentence
-Plan:     short bullets (your approach, not micro-steps)
-Own:      files/dirs you own + branch
-Done when: exact command (e.g. node scripts/team.mjs lock run --owner api -- pytest -q)
-Report:   <repo>-team/reports/<id>.md  — include RESULT: PASS|FAIL + UNVERIFIED: none|..., end with STATUS: done|blocked|failed
+## What changed
+- app/main.py: add X-Request-Id middleware
+
+## Verification
+- pytest -q: 14 passed in 2.31s
+
+STATUS: done — header middleware + tests added
 ```
 
-Role templates (`templates/roles/*.md`) are included in every bootstrap: reviewers only review
-(read-only lanes recommended), testers run the suite, implementers edit code, analysts research.
-Tasks marked `Decision level: hard-to-undo` must also carry `User confirmation: <who/when>` or
-`assign` refuses them. `Own` and `Done when` are parsed and stored at assign time: `verify <lane>`
-checks `git status` for changes outside `Own` (files, dirs, or globs like `tests/**`) and reruns
-the `Done when` command (stripping a leading `lock run --owner X --`). `accept <lane>` runs verify
-automatically for a pass and records the evidence in `team.verdict`; pass still requires a report
-with `STATUS: done` and `UNVERIFIED: none`. `--force` bypasses and is recorded as forced.
+每次 `accept` 的证据（commit、基线、基线之后的提交、改动文件、范围结果、命令退出码、输出尾部）都会写进 `team.json` 的 verdict，事后可查。
 
-- Lead assigns and verifies; workers report and stop. **Workers never message each other**
-  unless the user's task explicitly makes two lanes collaborate through files.
-- "Done" only counts after the lead checks `git diff` + runs/reads the check command.
-- Blocked workers say exactly what they need and stop — the lead answers with `send`.
+## 命令速查
 
-## Commands
+| 分类 | 命令 | 一句话说明 |
+|---|---|---|
+| 检查 | `doctor [repo]` | 检查环境 + hc 能力探测 |
+| 启动 | `up --name N --repo R --lanes a,b:tester` | 建 worktree / 团队文件并启动 worker（幂等） |
+| 观察 | `status [--json]` · `brief [--json]` · `collect` · `stats` | 状态表 / 待办优先摘要 / 报告摘要 / 统计 |
+| 派活 | `assign <lane> <file\|->` · `approve <lane>` · `send <lane> "..."` · `wait <lane\|all>` | 分配、批准提案、追问、等待 |
+| 验收 | `verify <lane>` · `accept <lane> [--issues\|--blocked] [--learn "..."] [--audit-of <id>]` | 证据检查 → 记录结论 |
+| 记忆 | `remember <owner> "..."` · `memory show\|list\|forget\|prune` | 类型化长期记忆管理 |
+| 维护 | `lock status\|acquire\|release\|break\|run` · `recover`（别名 `revive`）· `down [--tabs --space]` | 重任务锁、掉线重连、收队 |
+| 平台 | `hooks install\|status atomcode` | Windows AtomCode 状态钩子 |
 
-| Command | Description |
-|---|---|
-| `doctor [repo]` | Check node, git, hc, herdr-app and repo; probe hc version, `hc ls --json` shape and wait/send/label support, herdr-app version, with actionable hints. |
-| `up` | Create worktrees + files, launch workers in tabs (or `hc run` fallback). Idempotent. |
-| `status [--json]` | Live per-lane table with hc status, lock owner, last task/report. |
-| `assign <lane> <file\|->` | Archive task and send `[from:lead] TASK ...`; refuses busy workers. |
-| `send <lane> <msg>` | Guarded follow-up message. |
-| `collect [lane...]` | Per-lane live state + latest report `STATUS:`/`RESULT:`/`UNVERIFIED:` lines (`--full`, `--json`). |
-| `brief [--json]` | Attention-first summary: offline/blocked/error/unknown, proposals ready for `approve`, reports awaiting accept, `issues` verdicts, lock. |
-| `verify <lane> [--json] [--timeout S]` | Recheck worktree: changed files vs `Own`, rerun `Done when`; exit 1 on failure. |
-| `accept <lane> [--issues\|--blocked] [--note "..."] [--learn "lesson"] [--audit-of <task>] [--timeout S]` | Record verdict on `team.verdict` label; pass requires a clean report and verify OK (plus `AUDIT: PASS` and `--audit-of` for auditor lanes, and an existing pass audit for hard-to-undo tasks), and stores evidence. |
-| `approve <lane> [--note "..."]` | Gated workflow: approve `proposals/<task-id>.md`, archive its report as `<id>-proposal.md`, send `[from:lead] APPROVED <task-id>`. |
-| `remember <lane\|lead> "..." [--type pref\|fact\|pitfall\|decision] [--tag t] [--ttl-days N]` | Save a typed lesson to `memory/<owner>.md` (refuses secrets, dedupes, capped). |
-| `memory show\|list\|forget\|prune` | Inspect, retire, or prune expired long-term memory entries. |
-| `hooks install\|status atomcode [--data-dir D]` | Windows: compile `herdr-osc7501.exe` and merge 5 OSC 7501 hooks into AtomCode's `hooks.json` (preserves other hooks, backs up); `status` checks them. |
-| `stats [--json]` | Per-lane activity summary: tasks, reports, verdict, active memory, audits, workflow, max lanes. |
-| `wait <lane>` | Wait on one worker through `hc wait` (no sleep/poll). Use `hc wait --children all` for hc-run children under the lead. |
-| `lock ...` | Shared heavy-job lock: `status`, `acquire`, `release`, `break`, `run`. |
-| `recover` (alias `revive`) | Relaunch dead workers in the same worktree and space; refreshes `TEAM.md`. |
-| `down` | Kill worker terminals (`--tabs` closes their tabs, `--space` closes the team space). |
+完整参数、退出码、JSON 字段、环境变量：[`references/COMMANDS.md`](references/COMMANDS.md)。
 
-Useful options: `--wt-root`, `--base`, `--prefix`, `--agent`, `--ui app|hc|auto`, `--workflow light|gated`,
-`--max-lanes N` (1..8, default 4; more than 4 prints a warning), `--no-launch`, `--dry-run`, `--relaunch`,
-`--force-protocol`. Lane syntax `--lanes api,ui:reviewer,tests:tester` (default role `implementer`,
-roles `implementer`, `reviewer`, `tester`, `analyst`, `auditor`). Run `node scripts/team.mjs <cmd> --help`.
+## `up` 会创建什么
 
-### Gated workflow and auditor
-
-- `up --workflow gated`: every `assign` sends a proposal-only prompt. The worker writes
-  `proposals/<task-id>.md` (approach, files, verification, risks) and reports `STATUS: done —
-  proposal ready`; `approve <lane>` checks the proposal exists, keeps the old report as
-  `<task-id>-proposal.md`, and sends `APPROVED` so the worker implements the archived task.
-- `auditor` lanes are read-only: `verify` rejects any worktree change when the task has no `Own`.
-  A `Decision level: hard-to-undo` task is audit-gated: the auditor lane's report must contain
-  `AUDIT: PASS`, the lead runs `accept <auditor> --audit-of <task-id>`, and only then can the
-  target lane be accepted as pass. `--force` bypasses and is recorded as forced.
-
-### Memory v2
-
-- Entries look like `- [2026-12-29] [pitfall] text #tag @expires=2027-01-28`; types are
-  `pref` (偏好), `fact` (事实), `pitfall` (踩坑), `decision` (决策). Old untyped entries are read
-  as `fact`. Duplicates (punctuation-insensitive) are refused; credentials are refused.
-- On launch/`recover`, only non-expired entries are considered; when there are more than 12,
-  entries matching the current task's tags/words plus `pref`/`decision` entries are injected.
-  `memory prune` drops expired entries; `accept --learn "..." [--learn-type ...] [--learn-tag ...]`
-  saves a lesson after a pass (duplicates are skipped).
-
-### AtomCode status hooks (Windows)
-
-`node scripts/team.mjs hooks install atomcode` writes `herdr-osc7501.cs/.exe` into the AtomCode data
-dir (`--data-dir`, else `ATOMCODE_HOME`, else detected), merges 5 OSC 7501 hooks into `hooks.json`
-(backing up the old file), and leaves other hooks untouched. Start a fresh AtomCode session after
-installing. `status` shows `unknown` when an agent has no OSC 7501 reporting; check the screen with
-`hc read <terminal> --lines 40` — `status`/`brief` print this hint automatically.
-
-### Backend adapter
-
-All terminal I/O (`list`, `launch`, `send`, `label`, `wait`, `kill`) goes through one backend
-object in `scripts/team.mjs` (currently `herdr`; `HC_TEAM_BACKEND` accepts only `herdr` today), so a
-future backend (e.g. tmux) only has to implement those six methods.
-
-Note: `TEAM.md` is regenerated on every `up` / `recover`. If you hand-edit it, the next run saves
-your version as `TEAM.user.md` (and workers are told to read both), so local rules are not lost.
-Lasting rules can also go into `templates/TEAM.md` or the lead's memory (`remember lead "..."`).
-Cleanup after integration uses `git branch -d`, never `git clean -ffdx`.
-
-## How it uses hc and herdr-app
-
-- Launch: `herdr-app do space.new` / `tab.new` with `--argv` and `--task` puts each worker in a
-  named tab inside its own space, in its worktree folder, and sends the bootstrap prompt.
-  If no window is available (`--ui hc`), it uses `hc run --bg --name <prefix>-<lane> --cwd <worktree>`
-  then `hc send` for the bootstrap.
-- Status: `hc ls --json` (live state, agent status from OSC 7501).
-- Messages: `hc send`, guarded by status checks in the script.
-- Waiting: `hc wait <terminal>` or `hc wait --children all`.
-- Cleanup: `hc kill`, optionally `herdr-app do tab.close` / `space.close --confirmed true`.
-
-It reads `hc --skill` and `herdr-app --skill` manuals instead of guessing flags.
-
-## Credits & prior art
-
-This skill takes the good parts of earlier community work and rewrites the mechanics for
-`herdr-app` + `hc` (no legacy `herdr` CLI, no bash/jq/Python):
-
-- `markvdd/skills@herdr-team` — first team skill for the new Herdr Windows app + hc: worktree per
-  lane, 2x2 workers, fixed sessions for recovery, heavy-job lock, generated TEAM.md.
-- `arkezar/skills@herdr-team` — role separation (lead/analyst/auditor), proposal-before-action,
-  SDLC gates, team files kept in a dedicated folder.
-- `shunk031/skills@shunk031-herdr-orchestrate-workers` — evidence over reports, guarded messaging,
-  independent review, lifecycle cleanup.
-- `pedronauck/skills@herdr-orchestration` — controller/worker split, one named tab per worker.
-- `dailybothq/herdr-peers@herdr-peers` — explicit lead ownership and message discipline.
-- Agent-kit "herdr-team" (dev.to article _How I Manage 13 AI Coding Agents Across 10 Projects_) —
-  5-line task briefs, `[from:lead]` messages, one-line `STATUS:` reports, cross-model review.
-- [`singlebase-us/crew`](https://github.com/singlebase-us/crew) — long-lived employee roles,
-  persistent per-employee memory (size-capped, credential-refusing), verdicts, brief summary,
-  `RESULT:` / `UNVERIFIED:` report headers and decision levels ("hard-to-undo needs user
-  confirmation"). Re-implemented in zero-dependency Node for `herdr-app + hc`.
-
-## Compatibility
-
-- **herdr-core**: current `hc` (manual says: not the older `herdr`). Requires the agent command to
-  be interactive and accept an initial prompt argument (`claude`, `codex`, `atomcode`, ...).
-- **herdr-app**: current desktop app with `do space.new` / `tab.new` / `tab.close` / `space.close`.
-- **Agents**: Claude Code, AtomCode, Codex, Gemini CLI, or any interactive command. No one-shot
-  print modes. AtomCode on Windows reports status via OSC 7501 hooks (see troubleshooting).
-
-## Development
-
-```bash
-npm test          # unit + integration tests (temp git repo, no real agents launched)
-node scripts/team.mjs up --help
+```text
+<repo>-team/                      默认在仓库旁边，主仓库永远不会被弄脏
+├── TEAM.md                       团队规则书（生成；worker 启动先读它）
+├── TEAM.user.md                  手改 TEAM.md 被保留下来时的本地规则（也会被读）
+├── team.json                     lane / 分支 / worktree / 终端 / verdict / audits
+├── tasks/QUEUE.md                主控的待办队列
+├── tasks/task-template.md        任务模板拷贝
+├── tasks/<task-id>.md            每份分配过的任务存档
+├── reports/<task-id>.md          worker 报告（RESULT / UNVERIFIED / STATUS）
+├── proposals/<task-id>.md        gated 模式的方案
+├── memory/lead.md · <lane>.md    长期记忆
+├── lock.json                     重任务锁（按需创建）
+└── worktrees/<prefix>-<lane>/    每条 lane 的 git worktree
 ```
 
-CI runs on Windows and Ubuntu with Node 22. Contributions welcome — keep zero dependencies.
+## 长期记忆
+
+- 每行一条：`- [2026-12-29] [pitfall] pytest 通过再回报 #tests @expires=2027-01-28`
+- 四种类型：`pref` 偏好 · `fact` 事实 · `pitfall` 踩坑 · `decision` 决策
+- 每个 owner 上限 25 条 / 4000 字符；自动拒绝密钥凭据；忽略标点去重
+- 启动或 `recover` 时注入：过期条目跳过；超过 12 条时按当前任务关键词 / 标签相关性挑选
+- `accept <lane> --learn "教训"` 只在通过 pass 时写入；被 `--issues` / `--blocked` 调用时拒绝
+
+```powershell
+node scripts\team.mjs remember api "pytest -q always before reporting" --type pitfall --tag tests
+node scripts\team.mjs memory list
+node scripts\team.mjs memory show api
+```
+
+## 重任务锁
+
+两条 lane 同时跑 `cargo build` / 全量测试会互相抢缓存和磁盘。所有重命令都走同一把锁：
+
+```powershell
+node scripts\team.mjs lock run --owner api -- pytest -q
+```
+
+取锁、执行、必定释放，退出码原样返回；锁被占用时立刻失败并打印持有者。`verify` 遇到带锁的
+`Done when` 也会自动取同一把锁。
+
+## 适配的 Agent 与平台
+
+- **Agent**：任何可交互、接受首条 prompt 的 CLI，如 `claude`（默认）、`codex`、`atomcode`；`--agent "codex --model gpt-5"` 这样传。
+- **平台**：Windows / macOS / Linux；只用 Node 18+、git、hc。
+- **AtomCode（Windows）**：`node scripts\team.mjs hooks install atomcode` 一键安装 OSC 7501 状态钩子，
+  解决状态显示 `unknown` 的问题。
+
+## 和其他 team skill 的区别
+
+| | 旧版 team skill | **herdr-hc-team** |
+|---|---|---|
+| 运行时 | 旧 `herdr` CLI + `HERDR_ENV=1` | 新 `herdr-app` + `hc` |
+| 依赖 | bash + jq + python | 单个 Node 脚本，零依赖 |
+| 系统 | 多为 macOS / Linux | Windows / macOS / Linux |
+| 隔离 | 看实现 | 每条 lane 固定 worktree + 分支 |
+| 验收 | 相信 worker 的 "done" | hc 实时状态 + 基线 diff + 命令退出码 + 报告格式 |
+| 恢复 | 手动 | `recover` 原地拉起，沿用 worktree / 会话目录 / 空间 |
+
+## 文档地图
+
+| 文档 | 给谁看 | 内容 |
+|---|---|---|
+| [`README.md`](README.md) / [`README.en.md`](README.en.md) | 人 | 项目介绍、快速开始、使用方式 |
+| [`SKILL.md`](SKILL.md) | Agent（触发后加载） | Lead 操作手册，约 160 行 |
+| [`references/COMMANDS.md`](references/COMMANDS.md) | 人 / Agent | 全部命令、参数、退出码、JSON 字段 |
+| [`references/PROTOCOL.md`](references/PROTOCOL.md) | 维护者 / Agent | 规范：角色、决策级别、报告格式、验收门禁、锁、恢复 |
+| [`references/TROUBLESHOOTING.md`](references/TROUBLESHOOTING.md) | 人 / Agent | 按报错查：启动卡住、状态 unknown、verify/accept 被拒、锁、worktree |
+| [`templates/task-template.md`](templates/task-template.md) | Lead | 任务模板 + 完整示例 |
+| [`templates/roles/`](templates/roles/) | worker | 各角色提示词 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 人 | 版本变化 |
+
+## 开发
+
+```powershell
+npm test        # 18 项：单元 + 集成 + 假 hc 端到端，不启动真实 Agent
+```
+
+测试用 `HC_BIN` / `HERDR_APP_BIN` 指向 Node 写的假后端，因此不需要真实 hc 也能跑完整生命周期。
+CI 覆盖 Windows 和 Ubuntu（Node 22）。欢迎贡献，保持零依赖。
+
+## 致谢
+
+吸收了社区早期 herdr team skill 的好点子，并针对 `herdr-app` + `hc` 重写：
+
+- `markvdd/skills@herdr-team` — worktree per lane、固定会话恢复、重任务锁、生成的 TEAM.md
+- `arkezar/skills@herdr-team` — 角色分工（lead / analyst / auditor）、先方案后动手、SDLC 门禁
+- `shunk031/skills@shunk031-herdr-orchestrate-workers` — 证据优先、受控消息、独立评审
+- `pedronauck/skills@herdr-orchestration` — controller / worker 分离，一个 worker 一个命名标签页
+- `dailybothq/herdr-peers@herdr-peers` — 明确的 lead 所有权与消息纪律
+- [`singlebase-us/crew`](https://github.com/singlebase-us/crew) — 长期员工角色、类型化持久记忆、verdict、`brief`、`RESULT:` / `UNVERIFIED:` 报告头与决策级别
 
 ## License
 
-MIT
+[MIT](LICENSE)

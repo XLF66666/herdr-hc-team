@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.6.0 — 2026-12-29
+
+Gate-hardening and polish release after a quality review.
+
+- **verify/accept now cover committed work**: `assign` records the lane branch's base commit
+  (`taskMeta.baseCommit`); `verify <lane>` diffs `base..HEAD` plus the working tree and untracked
+  files (`git diff <base> --name-only --no-renames` + `git status`). Previously a worker could
+  `git commit` an out-of-scope file and pass verify with an empty `changedFiles` list. Evidence
+  now includes `baseline` and `commits` (commits since baseline).
+- **Missing task metadata fails verify** instead of silently skipping the Own/Done when checks
+  (use `--force` only after checking by hand).
+- **verify keeps the heavy-job lock**: when the task's `Done when` was wrapped in `lock run`, the
+  lead's verify acquires the same lock (busy lock → verify fails with a retry hint).
+- **`lock release` requires `--owner`** (or `--force`); previously a release without `--owner`
+  cleared any lane's lock.
+- **`send` to a blocked worker works**: `team.mjs send` passes `--force` to `hc send` when the
+  worker state is `blocked` (hc refuses otherwise); `assign --force` / `approve --force` do the same.
+- **Label fallback fixed**: `hc ls --json` carries no labels, so `laneLive` re-finds a stale
+  terminal address with `hc ls --json --label team=<prefix> --label worker=<name>`.
+- **`wait all [lane...]`** implemented (one `hc wait` per lane); `send` and `wait` accept `--wt-root`;
+  `send` accepts messages starting with `--` after `--`.
+- **`accept --learn` is pass-only** (refused with `--issues`/`--blocked`; use `remember`).
+  Memory dates/TTL now use the local calendar day instead of UTC.
+- `HC_BIN` / `HERDR_APP_BIN` may point to a `.js`/`.mjs` Node script (run with the current Node
+  binary) so tests can drive a fake `hc` / `herdr-app`.
+- Docs: fixed `wait all`, `memory show`, `--learn` wording; `Done when` runs via the system shell
+  (cmd.exe on Windows); SKILL.md quick start no longer hardcodes a broken `$team` variable;
+  TEAM.md lane count wording aligned with `--max-lanes`; task template explains committed changes.
+- Tests: added a stub-hc end-to-end test (up/status/assign/blocked send/wait all/gated approve/
+  recover/down), label fallback, committed out-of-scope regression, missing-metadata verify
+  failure, lock release ownership and `--learn` on issues; suite now 18 tests.
+- Docs revamp: `README.md` rewritten in Chinese as the primary human guide (problem framing,
+  architecture diagram, 5-command quick start, workflow modes, evidence gates, command cheat
+  sheet) with a modern English twin `README.en.md`; `SKILL.md` slimmed to the lead loop + rules
+  with a docs map; full command/flag/JSON/env-var reference moved to `references/COMMANDS.md`;
+  TOCs added to `COMMANDS.md`, `PROTOCOL.md` and `TROUBLESHOOTING.md` (symptom index table).
+
 ## 0.5.0 — 2026-12-29
 
 Compatibility and observability release: AtomCode status hooks, status fallbacks, backend adapter,

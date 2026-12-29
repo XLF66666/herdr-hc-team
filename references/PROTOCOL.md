@@ -2,6 +2,12 @@
 
 This is the normative version of what `team.mjs` generates into `TEAM.md`.
 
+**Contents**: [Roles](#roles) · [Decision levels](#decision-levels) ·
+[Persistent memory](#persistent-memory) · [Gated workflow](#gated-workflow) ·
+[Lane isolation](#lane-isolation) · [Message format](#message-format) ·
+[Acceptance gate](#acceptance-gate) · [Heavy-job lock](#heavy-job-lock) ·
+[Recovery](#recovery) · [Teardown](#teardown)
+
 ## Roles
 
 - **Lead** (one): talks to the user, splits work into lanes, starts the team, assigns tasks,
@@ -43,7 +49,7 @@ This is the normative version of what `team.mjs` generates into `TEAM.md`.
 - Injection on `up`/`recover`: expired entries are skipped; when more than 12 active entries
   exist, entries are scored by task/lane word and tag matches (`pref` +2, `decision` +1) and the
   top 12 are injected in original order. Memory is guidance, not task state; `accept --learn`
-  (duplicates skipped) records a lesson after a pass.
+  (allowed on a pass only, duplicates skipped) records a lesson. Dates use the local calendar day.
 - `TEAM.md` is regenerated on every `up`/`recover`. Generated files begin with
   `<!-- herdr-hc-team:generated v=... -->` and their hash is kept in `team.json` (`teamMdHash`).
   If TEAM.md differs from that hash (or lacks the marker on first run), the current content is
@@ -88,11 +94,16 @@ This is the normative version of what `team.mjs` generates into `TEAM.md`.
 A lane's task is accepted only when all are true:
 
 1. `hc` reports the worker finished its turn (idle/done) — no longer `working`.
-2. `verify <lane>` passes: `git status` shows changed files limited to the task's `Own` patterns
-   (files, directories, or globs), and the task's `Done when` command exits 0 in the worktree.
-   `assign` stores both fields from the task file; a leading `lock run --owner X --` is stripped
-   before rerunning.
-3. The "Done when" command passes (rerun by the lead via `verify` / `accept`).
+2. `verify <lane>` passes: changed files **since the task's base commit** — commits on the lane
+   branch (`git diff <base>..HEAD`) plus working-tree changes and untracked files (`git status`) —
+   limited to the task's `Own` patterns (files, directories, or globs), and the task's `Done when`
+   command exits 0 in the worktree. `assign` stores `Own`, `Done when` and the base commit SHA
+   from the lane worktree; a leading `lock run --owner X --` is stripped before rerunning and
+   verify takes the heavy-job lock itself (busy lock fails verify, retry after the job finishes).
+   Tasks without `Own`/`Done when` metadata fail verify.
+3. The "Done when" command passes (rerun by the lead via `verify` / `accept`; runs through the
+   system shell — cmd.exe on Windows, `sh` on Unix — so tasks should keep it cross-shell or use
+   `node -e`).
 4. `reports/<task-id>.md` exists and ends with `STATUS: done`, with `UNVERIFIED: none`.
 5. For auditor lanes: the report contains `AUDIT: PASS` and the lead records
    `accept <auditor> --audit-of <task-id>` (or the task had `Audit of: <task-id>`); this stores
@@ -100,9 +111,10 @@ A lane's task is accepted only when all are true:
 6. For `hard-to-undo` tasks: `team.audits[task-id].verdict === 'pass'` must exist before a target
    lane can be accepted as pass.
 7. Lead records `accept <lane>`, which reruns verify for a pass and stores the evidence (commit,
-   changed files, diff stat, scope result, check exit code/output tail, report status, audit when
-   relevant). `--learn "..."` appends a typed memory entry (duplicates skipped). Issues go back
-   via `send`. `accept --force` bypasses failures and is recorded as `forced: true`.
+   commits since baseline, baseline, changed files, diff stat, scope result, check exit code/output
+   tail, report status, audit when relevant). `--learn "..."` appends a typed memory entry after
+   a pass (duplicates skipped); it is refused with `--issues`/`--blocked` (use `remember`).
+   Issues go back via `send`. `accept --force` bypasses failures and is recorded as `forced: true`.
 
 Otherwise: `blocked` → answer the exact ask via `send`; `failed` → decide retry, narrower task,
 or take over; no response for too long → `hc read <worker> --lines 60`, then `hc interrupt`.
@@ -113,6 +125,7 @@ or take over; no response for too long → `hc read <worker> --lines 60`, then `
 - One holder at a time, fields: `owner`, `pid`, `since`, `command`.
 - `lock run --owner <lane> -- <cmd>` acquires, runs, releases in `finally`.
 - `lock status` shows holder and whether its pid is alive.
+- `lock release` requires `--owner <lane>` (use `--force` to clear any lock deliberately).
 - `lock break` is only for stale locks after checking the pid is gone; the lead may do this,
   workers never do.
 
