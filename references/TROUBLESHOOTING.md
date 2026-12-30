@@ -5,6 +5,7 @@ Find your symptom in the table, then read that section.
 | Symptom / error | Section |
 |---|---|
 | `hc` missing, wrong binary, no `HC_TERMINAL_ID` | [`hc` not found / wrong binary](#hc-not-found--wrong-binary) |
+| `hc` cannot access its pipe (`os error 5`), `batch file` cannot take a line break | [Windows: `hc` pipe access denied / agent wrapper errors](#windows-hc-pipe-access-denied--agent-wrapper-errors) |
 | Tab opens but the worker never turns `idle`, dialog on screen | [Worker tab opens but never becomes `idle`](#worker-tab-opens-but-never-becomes-idle) |
 | Status shows `unknown` (AtomCode / no OSC 7501) | [Worker state is `unknown`](#worker-state-is-unknown-no-status) |
 | `pending proposal`, `approve` refused, proposal missing | [Gated workflow errors](#gated-workflow-assign-approve-or-pending-proposal-errors) |
@@ -26,6 +27,26 @@ Find your symptom in the table, then read that section.
 - Override binaries with env vars: `HC_BIN`, `HERDR_APP_BIN`.
 - `herdr` (the old CLI) is **not** needed and not used. If a terminal has no `HC_TERMINAL_ID`,
   `team.mjs` still works: workers are launched independently.
+
+## Windows: `hc` pipe access denied / agent wrapper errors
+
+- **`the Windows core exists but this process cannot access its pipe: 拒绝访问。 (os error 5)`**:
+  herdr-core serves its named pipe (`\\.\pipe\herdr-core-<user>-default.sock`) through a DACL that
+  allows only `SYSTEM` and the user account that started the core. A process running under Codex's
+  Windows sandbox account (`CodexSandboxOffline`) is a different SID and is denied even though the
+  core is alive. `team.mjs doctor` now detects this case and prints a sandbox hint.
+  Fix: run the start script and every `team.mjs` command that calls `hc` (`recover`, `assign`,
+  `wait`, `accept`, …) from a normal desktop PowerShell; or start Codex with its sandbox disabled
+  (e.g. `codex --no-daemon --sandbox danger-full-access`). Do not try to "fix" it by elevating the
+  desktop shell — elevation is not the cause.
+- **`hc run failed ... is a batch file: it can't take an argument with a line break`**:
+  npm global installs put `claude.cmd` / `codex.cmd` first on PATH; `hc run` cannot hand a
+  multi-line initial prompt to a batch wrapper. Pass the real executable instead, e.g.
+  `--agent "D:/nodejs/node_global/node_modules/@anthropic-ai/claude-code/bin/claude.exe"` or the
+  native `codex.exe` under `node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/...`.
+- **Codex workers**: always add `--no-daemon` (`--agent "<codex.exe> --no-daemon"`, and keep
+  `--no-daemon` in `team.json`'s `agent` array). Without it Codex uses its shared background server
+  and its commands run outside hc, breaking status and reporting.
 
 ## Worker tab opens but never becomes `idle`
 
@@ -116,7 +137,9 @@ Find your symptom in the table, then read that section.
 ## `doctor` reports hc capability failures
 
 - `hc ls --json failed: ... (is herdr-core running?)`: start herdr-core / the Herdr app and retry;
-  if it still fails, update `hc` (the skill needs the JSON `ls` shape with `terminals[].address`
+  if the error says `cannot access its pipe` / `os error 5` (Windows), see
+  [Windows: `hc` pipe access denied](#windows-hc-pipe-access-denied--agent-wrapper-errors);
+  otherwise update `hc` (the skill needs the JSON `ls` shape with `terminals[].address`
   and `terminals[].state`).
 - `hc --help lacks: wait, send, label`: your `hc` is older than this skill expects; update
   herdr-core or point `HC_BIN` at the current binary. `HC_BIN` / `HERDR_APP_BIN` may also point to

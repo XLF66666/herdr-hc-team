@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.1 — 2026-12-31
+
+Windows + Codex hardening from a real team launch incident on Windows.
+
+- **`doctor` detects hc pipe access denied**: when `hc ls --json` fails with
+  `cannot access its pipe` / `os error 5`, the hint now points to the Windows sandbox account case
+  (e.g. Codex `CodexSandboxOffline`) and tells you to run from a normal desktop PowerShell or
+  disable the agent sandbox.
+- Docs: new troubleshooting section **Windows: `hc` pipe access denied / agent wrapper errors**
+  covering the herdr-core pipe DACL (SYSTEM + launching user only), npm `.cmd` wrappers rejected by
+  `hc run` for multi-line prompts, and the mandatory `--no-daemon` flag for Codex workers.
+- README / README.en: Windows entrypoint and Windows sandbox notes under Agents and platforms.
+
 ## 0.6.0 — 2026-12-29
 
 Gate-hardening and polish release after a quality review.

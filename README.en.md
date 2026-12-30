@@ -7,7 +7,7 @@
 One lead + 2–4 role-tagged workers, each in its own git worktree, branch and Herdr tab.
 5-line tasks, 3-line reports, and **acceptance by evidence — not by "done"**.
 
-[![version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.6.1-blue)](CHANGELOG.md)
 [![node](https://img.shields.io/badge/node-%E2%89%A518-3C873A)](package.json)
 [![tests](https://img.shields.io/badge/tests-18%20passing-brightgreen)](test/team.test.mjs)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -210,6 +210,14 @@ runs, always releases and preserves the exit code; a busy lock fails fast with t
 
 - Any interactive CLI agent that accepts an initial prompt: `claude` (default), `codex`,
   `atomcode`, ... passed via `--agent "codex --model gpt-5"`.
+- **Windows entrypoints**: globally installed `claude` / `codex` are usually npm `.cmd` wrappers;
+  `hc run` rejects them when the initial prompt spans lines (`is a batch file: it can't take an
+  argument with a line break`). Pass the native `.exe` (or `node <pkg>/bin/<tool>.js`) instead;
+  Codex also **must** get `--no-daemon`, e.g. `--agent "D:/.../codex.exe --no-daemon"`.
+- **Windows sandbox**: inside Codex's Windows sandbox account (`CodexSandboxOffline`) `hc` is
+  denied access to the herdr-core named pipe (`os error 5`). Run `team.mjs recover/assign/wait/
+  accept` (anything that calls `hc`) from a normal desktop PowerShell, or start Codex with its
+  sandbox disabled (e.g. `--sandbox danger-full-access`).
 - Windows, macOS, Linux — needs only Node 18+, git and `hc`.
 - AtomCode on Windows: `node scripts\team.mjs hooks install atomcode` installs OSC 7501 status
   hooks (fixes `unknown` status).

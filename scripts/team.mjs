@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const SKILL_DIR = path.resolve(path.dirname(SCRIPT), '..');
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 const MAX_LANES = 4;
 const HARD_MAX_LANES = 8;
 export const ROLES = ['implementer', 'reviewer', 'tester', 'analyst', 'auditor'];
@@ -2434,7 +2434,13 @@ function probeHc() {
   let lsDetail = '';
   const ls = hc(['ls', '--json'], { timeout: 15000 });
   if (!ls.ok) {
-    lsDetail = `hc ls --json failed: ${redact(ls.stderr || ls.stdout).split(/\r?\n/)[0] || `exit ${ls.status}`} (is herdr-core running?)`;
+    const rawAll = redact(ls.stderr || ls.stdout);
+    const first = rawAll.split(/\r?\n/)[0] || `exit ${ls.status}`;
+    if (/cannot access its pipe|os error 5|拒绝访问/i.test(rawAll)) {
+      lsDetail = `hc ls --json failed: ${first} — the core is running but this process cannot open its pipe (Windows sandbox account such as CodexSandboxOffline?). Run team.mjs from a normal desktop PowerShell, or start the agent with its sandbox disabled`;
+    } else {
+      lsDetail = `hc ls --json failed: ${first} (is herdr-core running?)`;
+    }
   } else {
     try {
       const j = JSON.parse(ls.stdout);
@@ -2828,7 +2834,9 @@ JSON/flag capabilities team.mjs depends on, with an actionable hint when somethi
             : 'hc --help failed'
         );
       }
-      detail = `${bad.join('; ')} — update herdr-core (hc --version / hc ls --json) or check HC_BIN`;
+      detail = !p.lsOk && /cannot open its pipe/.test(p.lsDetail)
+        ? bad.join('; ')
+        : `${bad.join('; ')} — update herdr-core (hc --version / hc ls --json) or check HC_BIN`;
     }
     checks.push(['hc capabilities', capsOk, detail, true]);
   }

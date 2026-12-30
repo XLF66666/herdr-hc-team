@@ -7,7 +7,7 @@
 一个主控（lead）+ 2–4 个带角色的 worker，各自独立 worktree / 分支 / 标签页。
 任务 5 行，回报 3 行，**验收看证据，不听“做完了”**。
 
-[![version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.6.1-blue)](CHANGELOG.md)
 [![node](https://img.shields.io/badge/node-%E2%89%A518-3C873A)](package.json)
 [![tests](https://img.shields.io/badge/tests-18%20passing-brightgreen)](test/team.test.mjs)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -219,6 +219,13 @@ node scripts\team.mjs lock run --owner api -- pytest -q
 ## 适配的 Agent 与平台
 
 - **Agent**：任何可交互、接受首条 prompt 的 CLI，如 `claude`（默认）、`codex`、`atomcode`；`--agent "codex --model gpt-5"` 这样传。
+- **Windows 入口**：npm 全局安装的 `claude` / `codex` 往往是 `.cmd` 批处理包装器，`hc run` 给它传多行首条
+  prompt 会报 `is a batch file: it can't take an argument with a line break`。请改传原生 `.exe`（或
+  `node <pkg>/bin/<tool>.js`）；Codex 还**必须**带 `--no-daemon`，例如
+  `--agent "D:/.../codex.exe --no-daemon"`。
+- **Windows 沙箱**：在 Codex 的 Windows 沙箱账户（`CodexSandboxOffline`）里跑 `hc` 会被拒绝访问
+  herdr-core 命名管道（`os error 5`）。`team.mjs recover/assign/wait/accept` 等要调 `hc` 的命令请在普通
+  桌面 PowerShell 里执行，或以关闭沙箱的方式启动 Codex（如 `--sandbox danger-full-access`）。
 - **平台**：Windows / macOS / Linux；只用 Node 18+、git、hc。
 - **AtomCode（Windows）**：`node scripts\team.mjs hooks install atomcode` 一键安装 OSC 7501 状态钩子，
   解决状态显示 `unknown` 的问题。
