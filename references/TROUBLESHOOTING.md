@@ -5,7 +5,9 @@ Find your symptom in the table, then read that section.
 | Symptom / error | Section |
 |---|---|
 | `hc` missing, wrong binary, no `HC_TERMINAL_ID` | [`hc` not found / wrong binary](#hc-not-found--wrong-binary) |
-| `hc` cannot access its pipe (`os error 5`), `batch file` cannot take a line break | [Windows: `hc` pipe access denied / agent wrapper errors](#windows-hc-pipe-access-denied--agent-wrapper-errors) |
+| `hc` cannot access its pipe (`os error 5`), Windows sandbox / desktop bridge | [Windows: `hc` pipe access denied / desktop bridge](#windows-hc-pipe-access-denied--desktop-bridge) |
+| `batch file` cannot take a line break, `.cmd` agent refused | [Windows: agent wrapper errors](#windows-agent-wrapper-errors) |
+| Bridge not running / `refused hc subcommand` / `already running` | [Desktop bridge issues](#desktop-bridge-issues) |
 | Tab opens but the worker never turns `idle`, dialog on screen | [Worker tab opens but never becomes `idle`](#worker-tab-opens-but-never-becomes-idle) |
 | Status shows `unknown` (AtomCode / no OSC 7501) | [Worker state is `unknown`](#worker-state-is-unknown-no-status) |
 | `pending proposal`, `approve` refused, proposal missing | [Gated workflow errors](#gated-workflow-assign-approve-or-pending-proposal-errors) |
@@ -28,25 +30,69 @@ Find your symptom in the table, then read that section.
 - `herdr` (the old CLI) is **not** needed and not used. If a terminal has no `HC_TERMINAL_ID`,
   `team.mjs` still works: workers are launched independently.
 
-## Windows: `hc` pipe access denied / agent wrapper errors
+## Windows: `hc` pipe access denied / desktop bridge
 
 - **`the Windows core exists but this process cannot access its pipe: 拒绝访问。 (os error 5)`**:
   herdr-core serves its named pipe (`\\.\pipe\herdr-core-<user>-default.sock`) through a DACL that
   allows only `SYSTEM` and the user account that started the core. A process running under Codex's
   Windows sandbox account (`CodexSandboxOffline`) is a different SID and is denied even though the
-  core is alive. `team.mjs doctor` now detects this case and prints a sandbox hint.
-  Fix: run the start script and every `team.mjs` command that calls `hc` (`recover`, `assign`,
-  `wait`, `accept`, …) from a normal desktop PowerShell; or start Codex with its sandbox disabled
-  (e.g. `codex --no-daemon --sandbox danger-full-access`). Do not try to "fix" it by elevating the
-  desktop shell — elevation is not the cause.
+  core is alive. `team.mjs doctor` detects this case and prints a hint.
+- **Fix — desktop bridge (recommended, one-time setup)**: the sandbox account *can* read/write
+  files inside the project workspace, including the team directory. Run once in a normal desktop
+  PowerShell (not inside Codex):
+
+  ```powershell
+  node scripts\team.mjs bridge install --wt-root E:\my-repo-team
+  ```
+
+  This creates a Windows Startup shortcut (`herdr-hc-team-bridge-<hash>.lnk`) for logon autostart
+  and starts the relay right away. From then on, Codex runs `team.mjs` commands itself: on the first
+  `cannot access its pipe`, `hc()` detects the live bridge (`<team root>/.bridge/status.json`) and
+  transparently routes the call through it. No flags, no manual desktop reruns. Check with
+  `bridge status`, `doctor --wt-root <team root>`; stop with `bridge stop`, remove autostart with
+  `bridge uninstall`.
+- **Alternative**: run `team.mjs` from a normal desktop PowerShell, or start the agent with its
+  sandbox disabled (e.g. `codex --no-daemon --sandbox danger-full-access`). Do not try to "fix" this
+  by elevating the desktop shell — elevation is not the cause.
+
+## Desktop bridge issues
+
+- **Bridge not running / calls still say `cannot access its pipe`**: run `bridge install` from
+  a *normal desktop PowerShell*. `bridge install` refuses inside a sandboxed session (it probes
+  `hc ls --json` first) because the relay itself needs pipe access. If the machine just rebooted,
+  check that the Startup shortcut exists and run `bridge status`. Also make sure the team root is
+  inside a directory the sandbox account can write (the Codex workspace or a `--add-dir` path),
+  otherwise the sandboxed process cannot create `<team root>/.bridge/req/*.json`.
+- **`bridge stopped responding` (exit 124)**: the heartbeat in `.bridge/status.json` is older than
+  15s and the relay is gone or frozen. Restart with `bridge install` (idempotent) or `bridge serve`.
+  Pending request files are discarded by the client; unresolved `res/` files older than 10 minutes
+  are swept by the relay.
+- **`bridge already running ... (pid N)`**: one relay per team root. Use `bridge status` / `bridge
+  stop`, or leave it running.
+- **`bridge refused hc subcommand "..."` (exit 2)**: the relay's allowlist only permits terminal
+  subcommands (`ls, get, run, send, wait, read, keys, interrupt, label, kill, rm, put, --version,
+  --help`). `exec`, `server`, `file`, `machine`, `update` are never relayed by design.
+- **`bridge did not become ready`**: inspect `<team root>/.bridge/bridge.log`; usually `hc` is not
+  on PATH for the desktop session that started the relay.
+- **Security note**: while the relay runs, any process that can write `<team root>/.bridge` can
+  drive `hc` terminals as the desktop user. Enable only on trusted workspaces, `bridge stop` when
+  idle. `HC_TEAM_BRIDGE=0` disables the client fallback; `HC_TEAM_BRIDGE_DIR` overrides the queue
+  path.
+
+## Windows: agent wrapper errors
+
 - **`hc run failed ... is a batch file: it can't take an argument with a line break`**:
   npm global installs put `claude.cmd` / `codex.cmd` first on PATH; `hc run` cannot hand a
   multi-line initial prompt to a batch wrapper. Pass the real executable instead, e.g.
   `--agent "D:/nodejs/node_global/node_modules/@anthropic-ai/claude-code/bin/claude.exe"` or the
   native `codex.exe` under `node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/...`.
-- **Codex workers**: always add `--no-daemon` (`--agent "<codex.exe> --no-daemon"`, and keep
-  `--no-daemon` in `team.json`'s `agent` array). Without it Codex uses its shared background server
-  and its commands run outside hc, breaking status and reporting.
+  `team.mjs up` / `recover` now refuses `.cmd` / `.bat` agents immediately (exit 2) with the same
+  hint instead of failing later at launch.
+- **Codex workers**: pass the native `codex.exe`; `team.mjs` automatically appends `--no-daemon`
+  and `--add-dir <team root>` to Codex agents when launching workers (so workers can read/write
+  `TEAM.md` / `reports/` outside their worktree in the Codex sandbox). Keeping `--no-daemon` in
+  `team.json`'s `agent` array is harmless — it is deduplicated. Without `--no-daemon` Codex uses
+  its shared background server and its commands run outside hc, breaking status and reporting.
 
 ## Worker tab opens but never becomes `idle`
 

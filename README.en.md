@@ -7,9 +7,9 @@
 One lead + 2–4 role-tagged workers, each in its own git worktree, branch and Herdr tab.
 5-line tasks, 3-line reports, and **acceptance by evidence — not by "done"**.
 
-[![version](https://img.shields.io/badge/version-0.6.1-blue)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.7.0-blue)](CHANGELOG.md)
 [![node](https://img.shields.io/badge/node-%E2%89%A518-3C873A)](package.json)
-[![tests](https://img.shields.io/badge/tests-18%20passing-brightgreen)](test/team.test.mjs)
+[![tests](https://img.shields.io/badge/tests-23%20passing-brightgreen)](test/team.test.mjs)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [GitHub](https://github.com/XLF66666/herdr-hc-team) · [Gitee](https://gitee.com/xie-linfeng-666/herdr-hc-team)
@@ -159,14 +159,14 @@ scope result, check exit code, output tail — in the verdict in `team.json`.
 
 | Group | Commands | Purpose |
 |---|---|---|
-| Check | `doctor [repo]` | Environment + hc capability probe |
+| Check | `doctor [repo] [--wt-root D]` | Environment + hc capability probe + bridge status |
 | Start | `up --name N --repo R --lanes a,b:tester` | Worktrees, team files, launch workers (idempotent) |
 | Observe | `status [--json]` · `brief [--json]` · `collect` · `stats` | Status table / attention summary / report digest / stats |
 | Dispatch | `assign <lane> <file\|->` · `approve <lane>` · `send <lane> "..."` · `wait <lane\|all>` | Assign, approve, follow up, wait |
 | Accept | `verify <lane>` · `accept <lane> [--issues\|--blocked] [--learn "..."] [--audit-of <id>]` | Evidence check → record verdict |
 | Memory | `remember <owner> "..."` · `memory show\|list\|forget\|prune` | Typed long-term memory |
 | Maintain | `lock status\|acquire\|release\|break\|run` · `recover` (`revive`) · `down [--tabs --space]` | Heavy-job lock, crash recovery, teardown |
-| Platform | `hooks install\|status atomcode` | Windows AtomCode status hooks |
+| Platform | `hooks install\|status atomcode` · `bridge install\|status\|stop\|uninstall` | Windows AtomCode status hooks; desktop hc relay for sandboxed Codex |
 
 Full flags, exit codes, JSON fields and env vars: **[references/COMMANDS.md](references/COMMANDS.md)**.
 
@@ -184,6 +184,7 @@ Full flags, exit codes, JSON fields and env vars: **[references/COMMANDS.md](ref
 ├── proposals/<task-id>.md        gated workflow proposals
 ├── memory/lead.md · <lane>.md    long-term memory
 ├── lock.json                     heavy-job lock (on demand)
+├── .bridge/                      desktop bridge queue (req/ res/ status.json bridge.log, on demand)
 └── worktrees/<prefix>-<lane>/    one git worktree per lane
 ```
 
@@ -212,15 +213,51 @@ runs, always releases and preserves the exit code; a busy lock fails fast with t
   `atomcode`, ... passed via `--agent "codex --model gpt-5"`.
 - **Windows entrypoints**: globally installed `claude` / `codex` are usually npm `.cmd` wrappers;
   `hc run` rejects them when the initial prompt spans lines (`is a batch file: it can't take an
-  argument with a line break`). Pass the native `.exe` (or `node <pkg>/bin/<tool>.js`) instead;
-  Codex also **must** get `--no-daemon`, e.g. `--agent "D:/.../codex.exe --no-daemon"`.
-- **Windows sandbox**: inside Codex's Windows sandbox account (`CodexSandboxOffline`) `hc` is
-  denied access to the herdr-core named pipe (`os error 5`). Run `team.mjs recover/assign/wait/
-  accept` (anything that calls `hc`) from a normal desktop PowerShell, or start Codex with its
-  sandbox disabled (e.g. `--sandbox danger-full-access`).
+  argument with a line break`). Pass the native `.exe` (or `node <pkg>/bin/<tool>.js`) instead.
+  For Codex, team.mjs now appends `--no-daemon` and `--add-dir <team root>` automatically (so
+  workers can read/write `TEAM.md` and `reports/` outside their worktree), and refuses `.cmd` /
+  `.bat` agents up front.
+- **Windows sandbox (Codex)**: inside Codex's Windows sandbox account (`CodexSandboxOffline`) `hc`
+  is denied access to the herdr-core named pipe (`os error 5`), although it can write the project's
+  team directory. Use the **desktop bridge** below.
 - Windows, macOS, Linux — needs only Node 18+, git and `hc`.
 - AtomCode on Windows: `node scripts\team.mjs hooks install atomcode` installs OSC 7501 status
   hooks (fixes `unknown` status).
+
+## Windows Codex sandbox: the desktop bridge
+
+Inside Codex's Windows sandbox, `hc` is refused by the OS (the pipe only grants `SYSTEM` and the
+desktop user). Previously you had to run team.mjs by hand in a desktop PowerShell; now **install
+the bridge once from the desktop** and Codex can run the whole loop by itself:
+
+```powershell
+# once, in a normal desktop PowerShell (not inside Codex): adds a logon autostart shortcut and starts it
+node scripts\team.mjs bridge install --wt-root E:\my-repo-team
+
+node scripts\team.mjs bridge status        # running? pid / heartbeat / pending requests
+node scripts\team.mjs bridge stop          # stop now
+node scripts\team.mjs bridge uninstall     # remove autostart and stop
+```
+
+How it works:
+
+- The bridge runs as the desktop user, polls `<team root>/.bridge/req/*.json`, executes `hc`, writes
+  `res/*.json`, and refreshes a heartbeat in `status.json` every 1.5s. That directory lives inside
+  the project workspace, which the sandbox account can read and write.
+- **No change to Codex commands**: `hc()` in team.mjs tries a direct call first; when it fails with
+  `cannot access its pipe` and the bridge is alive, later calls transparently go through the bridge.
+  If the bridge dies, calls fail fast with a restart hint and the direct path is re-probed.
+- **Least privilege**: the bridge only runs terminal-command subcommands (`ls, get, run, send, wait,
+  read, keys, interrupt, label, kill, rm, put, --version, --help`) and refuses `exec / server / file /
+  machine / update` and anything else.
+- **Trust boundary**: while the bridge runs, any process that can write `<team root>/.bridge` can
+  drive `hc` terminals as the desktop user. Enable it only for workspaces you trust; `bridge stop`
+  when idle. Set `HC_TEAM_BRIDGE=0` to ignore the bridge, or `HC_TEAM_BRIDGE_DIR` to use a custom
+  queue directory.
+- **The queue must be writable by the sandbox**: keep the team root inside a directory the Codex
+  workspace can write (usually inside the project folder, e.g. `E:\proj\proj-hc-team`), or launch
+  Codex with `--add-dir <team root>`; otherwise Codex cannot even write request files.
+- `team.mjs doctor --wt-root <team root>` reports whether the bridge is running.
 
 ## How it differs from other team skills
 
@@ -249,7 +286,7 @@ runs, always releases and preserves the exit code; a busy lock fails fast with t
 ## Development
 
 ```powershell
-npm test        # 18 tests: unit + integration + fake-hc end-to-end; no real agents launched
+npm test        # 23 tests: unit + integration + fake-hc end-to-end (incl. bridge fallback); no real agents launched
 ```
 
 Tests point `HC_BIN` / `HERDR_APP_BIN` at Node fake backends, so the full lifecycle runs without a

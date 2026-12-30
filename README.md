@@ -7,9 +7,9 @@
 一个主控（lead）+ 2–4 个带角色的 worker，各自独立 worktree / 分支 / 标签页。
 任务 5 行，回报 3 行，**验收看证据，不听“做完了”**。
 
-[![version](https://img.shields.io/badge/version-0.6.1-blue)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.7.0-blue)](CHANGELOG.md)
 [![node](https://img.shields.io/badge/node-%E2%89%A518-3C873A)](package.json)
-[![tests](https://img.shields.io/badge/tests-18%20passing-brightgreen)](test/team.test.mjs)
+[![tests](https://img.shields.io/badge/tests-23%20passing-brightgreen)](test/team.test.mjs)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [GitHub](https://github.com/XLF66666/herdr-hc-team) · [Gitee](https://gitee.com/xie-linfeng-666/herdr-hc-team)
@@ -163,14 +163,14 @@ STATUS: done — header middleware + tests added
 
 | 分类 | 命令 | 一句话说明 |
 |---|---|---|
-| 检查 | `doctor [repo]` | 检查环境 + hc 能力探测 |
+| 检查 | `doctor [repo] [--wt-root D]` | 检查环境 + hc 能力探测 + bridge 运行状态 |
 | 启动 | `up --name N --repo R --lanes a,b:tester` | 建 worktree / 团队文件并启动 worker（幂等） |
 | 观察 | `status [--json]` · `brief [--json]` · `collect` · `stats` | 状态表 / 待办优先摘要 / 报告摘要 / 统计 |
 | 派活 | `assign <lane> <file\|->` · `approve <lane>` · `send <lane> "..."` · `wait <lane\|all>` | 分配、批准提案、追问、等待 |
 | 验收 | `verify <lane>` · `accept <lane> [--issues\|--blocked] [--learn "..."] [--audit-of <id>]` | 证据检查 → 记录结论 |
 | 记忆 | `remember <owner> "..."` · `memory show\|list\|forget\|prune` | 类型化长期记忆管理 |
 | 维护 | `lock status\|acquire\|release\|break\|run` · `recover`（别名 `revive`）· `down [--tabs --space]` | 重任务锁、掉线重连、收队 |
-| 平台 | `hooks install\|status atomcode` | Windows AtomCode 状态钩子 |
+| 平台 | `hooks install\|status atomcode` · `bridge install\|status\|stop\|uninstall` | Windows AtomCode 状态钩子；桌面 hc 中继（沙箱里的 Codex 免手动代跑） |
 
 完整参数、退出码、JSON 字段、环境变量：[`references/COMMANDS.md`](references/COMMANDS.md)。
 
@@ -188,6 +188,7 @@ STATUS: done — header middleware + tests added
 ├── proposals/<task-id>.md        gated 模式的方案
 ├── memory/lead.md · <lane>.md    长期记忆
 ├── lock.json                     重任务锁（按需创建）
+├── .bridge/                      桌面中继文件队列（req/ res/ status.json bridge.log，按需创建）
 └── worktrees/<prefix>-<lane>/    每条 lane 的 git worktree
 ```
 
@@ -221,14 +222,42 @@ node scripts\team.mjs lock run --owner api -- pytest -q
 - **Agent**：任何可交互、接受首条 prompt 的 CLI，如 `claude`（默认）、`codex`、`atomcode`；`--agent "codex --model gpt-5"` 这样传。
 - **Windows 入口**：npm 全局安装的 `claude` / `codex` 往往是 `.cmd` 批处理包装器，`hc run` 给它传多行首条
   prompt 会报 `is a batch file: it can't take an argument with a line break`。请改传原生 `.exe`（或
-  `node <pkg>/bin/<tool>.js`）；Codex 还**必须**带 `--no-daemon`，例如
-  `--agent "D:/.../codex.exe --no-daemon"`。
-- **Windows 沙箱**：在 Codex 的 Windows 沙箱账户（`CodexSandboxOffline`）里跑 `hc` 会被拒绝访问
-  herdr-core 命名管道（`os error 5`）。`team.mjs recover/assign/wait/accept` 等要调 `hc` 的命令请在普通
-  桌面 PowerShell 里执行，或以关闭沙箱的方式启动 Codex（如 `--sandbox danger-full-access`）。
+  `node <pkg>/bin/<tool>.js`）；Codex 还会被自动补上 `--no-daemon` 和 `--add-dir <团队根>`（允许 worker
+  读写 worktree 之外的 `TEAM.md` / `reports/`），无需手写。
+- **Windows 沙箱（Codex）**：Codex 的 Windows 沙箱账户（`CodexSandboxOffline`）访问不了 herdr-core 命名
+  管道（`os error 5`），但它能读写所在项目的团队目录。本 skill 自带**桌面中继（bridge）**：见下节。
 - **平台**：Windows / macOS / Linux；只用 Node 18+、git、hc。
 - **AtomCode（Windows）**：`node scripts\team.mjs hooks install atomcode` 一键安装 OSC 7501 状态钩子，
   解决状态显示 `unknown` 的问题。
+
+## Windows 上的 Codex 沙箱：桌面中继（bridge）
+
+Codex 在 Windows 沙箱里发起 `hc` 会被系统拒绝（管道只授权给 `SYSTEM` 和当前桌面用户）。以前只能由你
+在桌面 PowerShell 手动代跑；现在**在桌面终端装一次中继即可**，之后 Codex 自己就能跑完整流程：
+
+```powershell
+# 仅一次：在普通桌面 PowerShell（不是 Codex 会话）里执行，创建登录自启快捷方式并立即启动
+node scripts\team.mjs bridge install --wt-root E:\my-repo-team
+
+node scripts\team.mjs bridge status        # 运行中？pid / 心跳 / 待处理请求数
+node scripts\team.mjs bridge stop          # 停掉当前中继
+node scripts\team.mjs bridge uninstall     # 删除登录自启并停止
+```
+
+工作方式：
+
+- 中继以桌面用户身份常驻，轮询 `<团队根>/.bridge/req/*.json`，执行 `hc`，把结果写到 `res/`，并每 1.5 秒
+  刷新心跳 `status.json`；该目录位于项目工作区，沙箱账户可读写。
+- **无需改任何 Codex 命令**：`team.mjs` 的 `hc()` 先尝试直连；一旦遇到 `cannot access its pipe`
+  且中继存活，后续调用自动改走中继；中继挂了会立即返回提示并自动回退直连检测。
+- **最小权限**：中继只放行终端命令类子命令（`ls, get, run, send, wait, read, keys, interrupt, label, kill,
+  rm, put, --version, --help`），拒绝 `exec / server / file / machine / update` 等。
+- **安全边界**：中继运行期间，能写 `<团队根>/.bridge` 的进程都能以桌面用户身份驱动 `hc` 终端；只对可信
+  工作区启用，不用时 `bridge stop`。`HC_TEAM_BRIDGE=0` 可让 `team.mjs` 忽略中继、`HC_TEAM_BRIDGE_DIR`
+  可指向自定义队列目录。
+- **队列目录要对沙箱可写**：团队根要放在 Codex 工作区能写的目录（通常是项目目录内，如
+  `E:\proj\proj-hc-team`），或在启动 Codex 时加 `--add-dir <团队根>`；否则 Codex 连请求文件都写不进去。
+- `team.mjs doctor --wt-root <团队根>` 会显示 `hc bridge` 是否在运行。
 
 ## 和其他 team skill 的区别
 
@@ -257,7 +286,7 @@ node scripts\team.mjs lock run --owner api -- pytest -q
 ## 开发
 
 ```powershell
-npm test        # 18 项：单元 + 集成 + 假 hc 端到端，不启动真实 Agent
+npm test        # 23 项：单元 + 集成 + 假 hc 端到端（含 bridge 回退），不启动真实 Agent
 ```
 
 测试用 `HC_BIN` / `HERDR_APP_BIN` 指向 Node 写的假后端，因此不需要真实 hc 也能跑完整生命周期。

@@ -1,6 +1,6 @@
 {
   "name": "herdr-hc-team",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Multi-agent team skill for the new Herdr desktop app (herdr-app) and herdr-core (hc): one lead + 2-4 workers, git worktrees, evidence-based acceptance, heavy-job lock, crash recovery.",
   "type": "module",
   "private": true,

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.7.0 — 2026-12-31
+
+Desktop bridge: sandboxed Codex on Windows can now run `team.mjs` on its own — no manual desktop
+PowerShell reruns.
+
+- **`bridge` command** (`serve|install|status|stop|uninstall`): file-queue relay in
+  `<team root>/.bridge/` (`req/`, `res/`, `status.json` heartbeat every 1.5s, `bridge.log`).
+  `bridge install` (run once from a normal desktop PowerShell) creates a Windows Startup `.lnk`
+  for logon autostart and starts the relay detached; `bridge stop` / `bridge uninstall` clean up;
+  `bridge status [--json]` reports pid/heartbeat/pending.
+- **Automatic hc fallback**: `team.mjs` remembers the team root and, when a direct `hc` call fails
+  with `cannot access its pipe`, transparently routes the request through a live bridge (and
+  short-circuits later calls via `HC_BRIDGE_MODE`). Dead bridges fail fast with exit `124` and a
+  restart hint. `HC_TEAM_BRIDGE=0` disables; `HC_TEAM_BRIDGE_DIR` overrides the queue path.
+- **Least-privilege relay allowlist**: only terminal subcommands are executed (`ls, get, run, send,
+  wait, read, keys, interrupt, label, kill, rm, put, --version, --help`); `exec`, `server`, `file`,
+  `machine`, `update` are refused with exit 2.
+- **Agent launch hardening**: Codex agents automatically get `--no-daemon` and
+  `--add-dir <team root>` (workers can write `TEAM.md` / `reports/` outside their worktree under
+  the Codex sandbox); `.cmd` / `.bat` agent paths are refused up front with a clear hint.
+- **`doctor`**: accepts `--wt-root`, reports `hc bridge` liveness, and prints an `hc pipe` hint with
+  the `bridge install` command when pipe access is denied.
+- Docs: README / README.en sections for the Windows Codex bridge, `references/COMMANDS.md` bridge
+  reference and env vars, `references/TROUBLESHOOTING.md` bridge troubleshooting, `SKILL.md` notes.
+- Tests: 23 passing (added bridge queue/allowlist, bridge auto-fallback end-to-end, agent argv
+  normalization, doctor pipe hint).
+
 ## 0.6.1 — 2026-12-31
 
 Windows + Codex hardening from a real team launch incident on Windows.

@@ -32,19 +32,25 @@ node scripts/team.mjs <command> --help
 | `HC_TEAM_BACKEND` | Terminal backend adapter; only `herdr` is supported. Any other value exits with a usage error. |
 | `ATOMCODE_HOME` | Alternate AtomCode data directory for `hooks`. |
 | `HC_TERMINAL_ID` | Your own `hc` terminal address (read by `hc`, not required by `team.mjs`). |
+| `HC_TEAM_BRIDGE` | `0` / `off` disables the desktop bridge fallback in `team.mjs` (default: enabled when a bridge is running). |
+| `HC_TEAM_BRIDGE_DIR` | Override the bridge queue directory (default `<wt-root>/.bridge`). |
 
 ---
 
 ## Team lifecycle
 
-### `doctor [repo]`
+### `doctor [repo] [--wt-root <dir>]`
 
 Checks Node ≥ 18, git, `hc`, `herdr-app`, and the repo. Probes `hc --version`,
 `hc ls --json` shape, and `wait` / `send` / `label` support. Every line is `ok` or a hint.
+When `hc` fails with `cannot access its pipe` / `os error 5` (Windows sandbox account such as
+`CodexSandboxOffline`), it prints an `hc pipe` line with the bridge install command. If a team
+root is given (`--wt-root`) or discoverable from cwd, an `hc bridge` line reports whether the
+desktop bridge is running; `hc` calls in this command automatically use the bridge when present.
 
 ```powershell
 node scripts/team.mjs doctor
-node scripts/team.mjs doctor E:\my-repo
+node scripts/team.mjs doctor E:\my-repo --wt-root E:\my-repo-team
 ```
 
 ### `up --name <Name> --repo <path> --lanes <spec> [options]`
@@ -256,6 +262,46 @@ Writes `herdr-osc7501.cs`, compiles `herdr-osc7501.exe` with the built-in .NET F
 anything is missing). Start a fresh AtomCode session after installing. Data dir resolution:
 `--data-dir` > `ATOMCODE_HOME` > `~/.atomcode/data` or `%APPDATA%` dir with `hooks.json` >
 `D:\AtomCode\data` > default.
+
+### `bridge [serve|install|status|stop|uninstall] [--wt-root <dir>]`
+
+Desktop relay for sandboxed agents (Codex on Windows): runs `hc` as the desktop user when a
+sandboxed process cannot open the herdr-core pipe. Queue lives in `<wt-root>/.bridge/`:
+
+```text
+.bridge/
+  req/<id>.json     request  { id, args, timeoutMs, ts }
+  res/<id>.json     response { id, ok, status, stdout, stderr, ts }   (deleted after the client reads it)
+  status.json       heartbeat { pid, version, wtRoot, hc, host, startedAt, updatedAt, pending }   (1.5s)
+  bridge.log        one line per relayed request
+```
+
+| Action | Behavior |
+|---|---|
+| `serve` | Run the relay loop in this session (probes `hc ls --json` once; refuses if another live bridge exists). `--once` handles queued requests and exits (used by tests); `--interval <ms>` sets poll interval (≥20, default 150). |
+| `install` | Must run where `hc` works (normal desktop PowerShell). Creates a Windows Startup shortcut `herdr-hc-team-bridge-<sha1(wtRoot)8>.lnk` for logon autostart and starts the relay immediately (`--no-start` skips starting). On non-Windows prints the manual `serve` command. |
+| `status [--json]` | `{ running, pid, root, hc, version, heartbeatAgeMs, pending }` or `{ running: false, root, hint }`. Heartbeat older than 15s counts as not running. |
+| `stop` | Stops the daemon recorded in `status.json`. |
+| `uninstall` | Removes the Startup shortcut and stops the relay. |
+
+**Automatic fallback**: `team.mjs` runs `hc` directly first. On `cannot access its pipe`
+(`isHcPipeDenied`) with a live bridge and an available queue dir (from `--wt-root`, team root
+lookup, `HC_TEAM_BRIDGE_DIR`, or `HC_BRIDGE_MODE`), the call is sent through the bridge instead;
+the process remembers this (`HC_BRIDGE_MODE`) so later calls skip the failing direct attempt.
+If the bridge stops responding, the client returns exit `124` with a restart hint.
+
+**Subcommand allowlist** (relay refuses everything else with exit `2`):
+`ls, get, run, send, wait, read, keys, interrupt, label, kill, rm, put, --version, --help`.
+Dangerous or non-terminal subcommands (`exec`, `server`, `file`, `machine`, `update`, ...) are
+never relayed. Trust boundary: any process that can write `<wt-root>/.bridge` can drive `hc`
+terminals as the desktop user while the bridge runs. The queue directory must also be writable by
+the sandboxed caller (keep the team root inside the Codex workspace, or launch Codex with
+`--add-dir <wt-root>`), otherwise request files cannot be written.
+
+**Agent normalization**: for Codex agents (`codex`, `codex.exe`, `node codex.js`), `up` / `recover`
+add `--no-daemon` and `--add-dir <team root>` automatically (unless already present), so workers can
+write `TEAM.md`/`reports/` outside their worktree under the Codex sandbox. `.cmd` / `.bat` agent
+paths are refused with exit `2` because `hc run` cannot pass multi-line prompts to batch wrappers.
 
 ---
 

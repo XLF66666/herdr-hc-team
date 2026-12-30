@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   slugPrefix,
@@ -18,6 +18,10 @@ import {
   bootstrapFor,
   buildAtomCodeHooks,
   parseMemoryLine,
+  bridgePaths,
+  isHcPipeDenied,
+  normalizeAgentArgv,
+  assertLaunchableAgent,
   UsageError,
 } from '../scripts/team.mjs';
 
@@ -1032,6 +1036,167 @@ test('integration: stub hc end-to-end — up, status, label fallback, assign, bl
     r = runCli(['down', '--wt-root', wtRoot], { env });
     assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.ok(!readState().terminals.some((t) => t.name === 'demo-api' || t.name === 'demo-tests'));
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
+test('doctor flags hc pipe access denial with a Windows sandbox hint', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'team-doctor-'));
+  try {
+    const deniedHc = path.join(tmp, 'denied-hc.js');
+    fs.writeFileSync(
+      deniedHc,
+      `process.stderr.write('unavailable: the Windows core exists but this process cannot access its pipe: 拒绝访问。 (os error 5)\\n'); process.exit(5);\n`
+    );
+    const r = runCli(['doctor'], { cwd: tmp, env: { HC_BIN: deniedHc } });
+    assert.match(r.stdout, /cannot access its pipe/);
+    assert.match(r.stdout, /bridge install/);
+    assert.match(r.stdout, /Codex|sandbox/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('isHcPipeDenied detects Windows pipe access denial', () => {
+  assert.equal(
+    isHcPipeDenied({ status: 5, stdout: '', stderr: 'unavailable: the Windows core exists but this process cannot access its pipe: 拒绝访问。 (os error 5)' }),
+    true
+  );
+  assert.equal(isHcPipeDenied({ status: 1, stdout: '', stderr: 'some other error' }), false);
+});
+
+test('normalizeAgentArgv adds --no-daemon and --add-dir for Codex; rejects .cmd wrappers', () => {
+  const wt = 'E:\\proj\\demo-hc-team';
+  const codex = normalizeAgentArgv(['C:/bin/codex.exe'], wt);
+  assert.deepEqual(codex, ['C:/bin/codex.exe', '--no-daemon', '--add-dir', wt]);
+  const explicit = normalizeAgentArgv(['C:/bin/codex.exe', '--no-daemon', '--add-dir', wt, '--model', 'x'], wt);
+  assert.equal(explicit.filter((a) => a === '--no-daemon').length, 1);
+  assert.equal(explicit.filter((a) => a === '--add-dir').length, 1);
+  assert.equal(explicit[explicit.length - 1], 'x');
+  assert.deepEqual(normalizeAgentArgv(['claude', '--flag'], wt), ['claude', '--flag']);
+  assert.throws(() => assertLaunchableAgent(['D:/npm/codex.cmd']), /wrapper/i);
+  assert.doesNotThrow(() => assertLaunchableAgent(codex));
+});
+
+test('bridge serve --once executes allowed hc requests and refuses unsafe subcommands', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'team-bridge-'));
+  try {
+    const fakeHc = path.join(tmp, 'fake-hc.js');
+    fs.writeFileSync(
+      fakeHc,
+      `const args = process.argv.slice(2);
+if (args[0] === 'ls') { console.log('[]'); process.exit(0); }
+if (args[0] === 'get') { console.log(JSON.stringify({ terminal: args[1], mode: args[2] || 'screen' })); process.exit(0); }
+process.stderr.write('unexpected args: ' + args.join(' ')); process.exit(3);
+`
+    );
+    const env = { ...process.env, HC_BIN: fakeHc };
+    const paths = bridgePaths(tmp);
+    fs.mkdirSync(paths.reqDir, { recursive: true });
+    fs.mkdirSync(paths.resDir, { recursive: true });
+
+    const req = (id, args) => {
+      fs.writeFileSync(path.join(paths.reqDir, id + '.json'), JSON.stringify({ id, args, ts: Date.now() }));
+    };
+    const readRes = (id) => JSON.parse(fs.readFileSync(path.join(paths.resDir, id + '.json'), 'utf8'));
+
+    const r = runCli(['bridge', 'serve', '--wt-root', tmp, '--once'], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.equal(fs.existsSync(paths.statusFile), false, 'status file is removed after --once');
+
+    req('a1', ['ls', '--json']);
+    req('a2', ['get', 't1', 'keys']);
+    let s = runCli(['bridge', 'serve', '--wt-root', tmp, '--once'], { env });
+    assert.equal(s.status, 0, s.stderr + s.stdout);
+    let res = readRes('a1');
+    assert.equal(res.ok, true);
+    assert.deepEqual(JSON.parse(res.stdout), []);
+    res = readRes('a2');
+    assert.equal(res.ok, true);
+    assert.deepEqual(JSON.parse(res.stdout), { terminal: 't1', mode: 'keys' });
+    assert.equal(fs.readdirSync(paths.reqDir).filter((f) => f.endsWith('.json')).length, 0, 'requests are consumed');
+
+    req('bad1', ['exec', 't1', 'rm -rf /']);
+    req('bad2', ['update']);
+    s = runCli(['bridge', 'serve', '--wt-root', tmp, '--once'], { env });
+    assert.equal(s.status, 0, s.stderr + s.stdout);
+    assert.equal(readRes('bad1').status, 2);
+    assert.match(readRes('bad1').stderr, /refused hc subcommand "exec"/);
+    assert.equal(readRes('bad2').status, 2);
+
+    s = runCli(['bridge', 'status', '--wt-root', tmp, '--json'], { env });
+    assert.equal(s.status, 0, s.stderr + s.stdout);
+    assert.equal(JSON.parse(s.stdout).running, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('bridge auto-fallback: hc pipe denial is answered through a running bridge', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'team-bridge-e2e-'));
+  try {
+    const marker = path.join(tmp, 'via-bridge.flag');
+    const hcStub = path.join(tmp, 'fake-hc.js');
+    const appStub = path.join(tmp, 'fake-app.js');
+    const stateFile = path.join(tmp, 'hc-state.json');
+    // Direct calls from the "sandbox" fail with Windows pipe denial until the marker exists;
+    // the bridge runs after the marker is created, so its own hc probe succeeds.
+    const guard = `if (process.env.BRIDGE_TEST_RELAY !== '1' && !fs.existsSync(${JSON.stringify(marker)})) {
+  process.stderr.write('unavailable: the Windows core exists but this process cannot access its pipe: 拒绝访问。 (os error 5)\\n');
+  process.exit(5);
+}
+`;
+    fs.writeFileSync(hcStub, FAKE_HC_SOURCE.replace('const args = process.argv.slice(2);', `${guard}const args = process.argv.slice(2);`));
+    fs.writeFileSync(appStub, FAKE_APP_SOURCE);
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    git(['init', '-b', 'main'], repo);
+    git(['config', 'user.email', 'test@example.com'], repo);
+    git(['config', 'user.name', 'Test User'], repo);
+    fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n');
+    git(['add', '.'], repo);
+    git(['commit', '-m', 'init'], repo);
+    const wtRoot = path.join(tmp, 'demo-hc-team');
+    const env = { ...process.env, HC_BIN: hcStub, HERDR_APP_BIN: appStub, FAKE_HC_STATE: stateFile };
+    fs.writeFileSync(marker, '1');
+    let r = runCli(['up', '--name', 'Demo', '--repo', repo, '--lanes', 'api', '--wt-root', wtRoot, '--ui', 'hc'], { env });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+
+    const child = spawn(process.execPath, [SCRIPT, 'bridge', 'serve', '--wt-root', wtRoot, '--interval', '40'], {
+      env: { ...env, BRIDGE_TEST_RELAY: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      let live = false;
+      for (let i = 0; i < 60; i++) {
+        const s = runCli(['bridge', 'status', '--wt-root', wtRoot, '--json'], { env });
+        if (s.status === 0 && JSON.parse(s.stdout).running) {
+          live = true;
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 100));
+      }
+      assert.ok(live, 'bridge did not report running');
+
+      // From now on direct hc fails like a sandboxed Codex session: status must go through the bridge.
+      fs.unlinkSync(marker);
+      r = runCli(['status', '--wt-root', wtRoot], { env });
+      assert.equal(r.status, 0, r.stderr + r.stdout);
+      assert.match(r.stdout, /team Demo/);
+      const log = fs.readFileSync(path.join(wtRoot, '.bridge', 'bridge.log'), 'utf8');
+      assert.match(log, / -> 0/);
+    } finally {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+    }
   } finally {
     try {
       fs.rmSync(tmp, { recursive: true, force: true });

@@ -7,12 +7,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const SKILL_DIR = path.resolve(path.dirname(SCRIPT), '..');
-const VERSION = '0.6.1';
+const VERSION = '0.7.0';
 const MAX_LANES = 4;
 const HARD_MAX_LANES = 8;
 export const ROLES = ['implementer', 'reviewer', 'tester', 'analyst', 'auditor'];
@@ -28,6 +28,16 @@ const BACKEND_NAME = process.env.HC_TEAM_BACKEND || 'herdr';
 const HC = process.env.HC_BIN || 'hc';
 const APP = process.env.HERDR_APP_BIN || 'herdr-app';
 const IS_WIN = process.platform === 'win32';
+const BRIDGE_HEARTBEAT_MS = 1500;
+const BRIDGE_STALE_MS = 15000;
+// hc subcommands the desktop bridge will execute for a sandboxed caller. Arbitrary command
+// execution (exec/server/file/machine/update) is deliberately NOT bridged.
+const BRIDGE_ALLOWED = [
+  'ls', 'get', 'run', 'send', 'wait', 'read', 'keys', 'interrupt', 'label', 'kill', 'rm', 'put',
+  '--version', '--help',
+];
+let ACTIVE_WT_ROOT = null; // team root of the command being run (set by loadTeam / saveTeam / up)
+let HC_BRIDGE_MODE = null; // null = direct first, true = forced bridge after a pipe-denied error
 
 export class UsageError extends Error {}
 
@@ -222,6 +232,7 @@ function teamPaths(wtRoot) {
     proposalsDir: path.join(root, 'proposals'),
     lockFile: path.join(root, 'lock.json'),
     worktreesDir: path.join(root, 'worktrees'),
+    bridgeDir: path.join(root, '.bridge'),
   };
 }
 
@@ -261,8 +272,161 @@ function haveHc() {
   return runBin(HC, ['--version'], { timeout: 8000 }).ok;
 }
 
+/* ------------------------------------------------------------------ */
+/* desktop bridge (hc relay for sandboxed agents, e.g. Codex on Windows) */
+/* ------------------------------------------------------------------ */
+
+export function bridgePaths(wtRoot) {
+  const dir = path.join(path.resolve(wtRoot), '.bridge');
+  return {
+    dir,
+    reqDir: path.join(dir, 'req'),
+    resDir: path.join(dir, 'res'),
+    statusFile: path.join(dir, 'status.json'),
+    logFile: path.join(dir, 'bridge.log'),
+  };
+}
+
+function writeJsonAtomic(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(obj)}\n`);
+  try {
+    fs.renameSync(tmp, file);
+  } catch {
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      /* no existing file */
+    }
+    fs.renameSync(tmp, file);
+  }
+}
+
+export function isHcPipeDenied(r) {
+  if (!r || r.ok) return false;
+  const s = `${r.stderr || ''}\n${r.stdout || ''}`;
+  return /cannot access its pipe/i.test(s) || /管道.{0,20}(拒绝访问|权限)/.test(s);
+}
+
+function bridgePidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === 'EPERM');
+  }
+}
+
+function readBridgeStatus(dir) {
+  try {
+    const s = readJson(path.join(dir, 'status.json'));
+    const ageMs = Date.now() - Number(s.updatedAt || 0);
+    return { ...s, ageMs, alive: ageMs >= 0 && ageMs < BRIDGE_STALE_MS && bridgePidAlive(Number(s.pid)) };
+  } catch {
+    return null;
+  }
+}
+
+function bridgeDirFor() {
+  if (process.env.HC_TEAM_BRIDGE === '0' || process.env.HC_TEAM_BRIDGE === 'off') return null;
+  if (process.env.HC_TEAM_BRIDGE_DIR) return path.resolve(process.env.HC_TEAM_BRIDGE_DIR);
+  if (ACTIVE_WT_ROOT) return bridgePaths(ACTIVE_WT_ROOT).dir;
+  try {
+    return bridgePaths(findTeamRoot(process.cwd())).dir;
+  } catch {
+    return null;
+  }
+}
+
+export function bridgeRequest(dir, args, o = {}) {
+  const reqDir = path.join(dir, 'req');
+  const resDir = path.join(dir, 'res');
+  const id = `${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  const timeoutMs = Number.isFinite(o.timeout) && o.timeout > 0 ? o.timeout : 120000;
+  try {
+    writeJsonAtomic(path.join(reqDir, `${id}.json`), {
+      id,
+      args: args.map(String),
+      timeoutMs,
+      ts: Date.now(),
+    });
+  } catch (e) {
+    return { ok: false, status: 126, stdout: '', stderr: `hc bridge: cannot write request (${e.message})` };
+  }
+  const resFile = path.join(resDir, `${id}.json`);
+  const deadline = Date.now() + timeoutMs + 15000;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(resFile)) {
+      try {
+        const j = readJson(resFile);
+        try {
+          fs.unlinkSync(resFile);
+        } catch {
+          /* ignore */
+        }
+        return {
+          ok: !!j.ok,
+          status: typeof j.status === 'number' ? j.status : j.ok ? 0 : 1,
+          stdout: j.stdout || '',
+          stderr: j.stderr || '',
+        };
+      } catch {
+        /* response still being written atomically; retry */
+      }
+    }
+    const st = readBridgeStatus(dir);
+    if (!st || !st.alive) {
+      try {
+        fs.unlinkSync(path.join(reqDir, `${id}.json`));
+      } catch {
+        /* already picked up */
+      }
+      return {
+        ok: false,
+        status: 124,
+        stdout: '',
+        stderr: `hc bridge stopped responding (${dir}) — start it from a desktop PowerShell: node "${SCRIPT}" bridge install --wt-root "${ACTIVE_WT_ROOT || '<team root>'}"`,
+      };
+    }
+    sleepSync(50);
+  }
+  try {
+    fs.unlinkSync(path.join(reqDir, `${id}.json`));
+  } catch {
+    /* ignore */
+  }
+  return {
+    ok: false,
+    status: 124,
+    stdout: '',
+    stderr: `hc bridge timeout after ${Math.round(timeoutMs / 1000)}s (${dir})`,
+  };
+}
+
 function hc(args, o = {}) {
-  return runBin(HC, args, o);
+  if (HC_BRIDGE_MODE === true) {
+    const dir = bridgeDirFor();
+    if (dir) return bridgeRequest(dir, args, o);
+  }
+  const r = runBin(HC, args, o);
+  if (r.ok || HC_BRIDGE_MODE === false) return r;
+  if (!isHcPipeDenied(r)) return r;
+  const dir = bridgeDirFor();
+  if (dir) {
+    const st = readBridgeStatus(dir);
+    if (st && st.alive) {
+      HC_BRIDGE_MODE = true;
+      return bridgeRequest(dir, args, o);
+    }
+    const root = ACTIVE_WT_ROOT || '<team root>';
+    return {
+      ...r,
+      stderr: `${r.stderr || ''}\nhint: hc pipe access denied — if this process is sandboxed (CodexSandbox*), start the desktop relay once from a normal desktop PowerShell: node "${SCRIPT}" bridge install --wt-root "${root}"`,
+    };
+  }
+  return r;
 }
 
 function hcJson(args, o = {}) {
@@ -364,12 +528,15 @@ function loadTeamFrom(root) {
 }
 
 function loadTeam(wtRoot) {
-  return loadTeamFrom(wtRoot);
+  const team = loadTeamFrom(wtRoot);
+  ACTIVE_WT_ROOT = path.resolve(team.wtRoot || wtRoot);
+  return team;
 }
 
 function saveTeam(team) {
   const paths = teamPaths(team.wtRoot);
   fs.mkdirSync(paths.wtRoot, { recursive: true });
+  ACTIVE_WT_ROOT = path.resolve(team.wtRoot);
   writeJson(paths.teamFile, team);
 }
 
@@ -839,6 +1006,35 @@ function newLane(team, laneName, role = DEFAULT_ROLE) {
 /* launching                                                           */
 /* ------------------------------------------------------------------ */
 
+/** Flags Codex needs when launched as a team worker (Windows-safe entrypoints). */
+export function normalizeAgentArgv(agent, wtRoot) {
+  const argv = Array.isArray(agent) ? agent.map(String) : [];
+  if (!argv.length) return argv;
+  const base0 = path.basename(argv[0]).toLowerCase();
+  const base1 = argv[1] ? path.basename(argv[1]).toLowerCase() : '';
+  const isCodex = /^codex(\.exe|\.js)?$/.test(base0) || (/^node(\.exe)?$/.test(base0) && /^codex(\.js)?$/.test(base1));
+  if (!isCodex) return argv;
+  const out = [...argv];
+  if (!out.includes('--no-daemon')) out.push('--no-daemon');
+  if (wtRoot && !out.some((a) => a === '--add-dir' || a.startsWith('--add-dir='))) {
+    // Workers must read TEAM.md and write reports/memory under the team root, which is outside
+    // their worktree; --add-dir makes that writable in Codex's sandbox without permission prompts.
+    out.push('--add-dir', path.resolve(wtRoot));
+  }
+  return out;
+}
+
+export function assertLaunchableAgent(agentArgv) {
+  const exe = agentArgv[0] || '';
+  if (/\.(cmd|bat)$/i.test(exe)) {
+    throw new UsageError(
+      `agent "${exe}" is a Windows batch wrapper: hc cannot pass a multi-line first prompt to .cmd/.bat files. ` +
+        `Pass the native executable (e.g. .../@anthropic-ai/claude-code/bin/claude.exe or .../@openai/codex/.../codex.exe) ` +
+        `or "node <pkg>/bin/<tool>.js" as --agent.`
+    );
+  }
+}
+
 function appLaunchOne(team, lane, opts = {}) {
   const layout = appLayout();
   if (!layout) throw new UsageError('herdr-app window is not reachable — open the app or use --ui hc');
@@ -847,7 +1043,7 @@ function appLaunchOne(team, lane, opts = {}) {
   if (!spaceAlive) space = null;
 
   const bootstrap = bootstrapFor(team, lane, opts.recovered);
-  const argvJson = JSON.stringify(team.agent);
+  const argvJson = JSON.stringify(normalizeAgentArgv(team.agent, team.wtRoot));
   let res;
   if (!space) {
     const spaceName = team.spaceName || `${team.name} team`;
@@ -881,6 +1077,8 @@ function appLaunchOne(team, lane, opts = {}) {
 
 function hcLaunchOne(team, lane, opts = {}) {
   if (!haveHc()) throw new UsageError('hc not found on PATH (set HC_BIN or install herdr-core)');
+  const agentArgv = normalizeAgentArgv(team.agent, team.wtRoot);
+  assertLaunchableAgent(agentArgv);
   const bootstrap = bootstrapFor(team, lane, opts.recovered);
   const args = [
     'run',
@@ -891,7 +1089,7 @@ function hcLaunchOne(team, lane, opts = {}) {
     '--cwd',
     lane.worktree,
     ...workerLabels(team, lane).flatMap((kv) => ['--label', kv]),
-    ...team.agent,
+    ...agentArgv,
     bootstrap,
   ];
   const r = hc(args, { timeout: 60000 });
@@ -971,6 +1169,8 @@ Lead commands
   down [--tabs] [--space]       kill worker terminals (worktrees stay)
   lock <status|acquire|release|break|run> ...   shared heavy-job lock
   hooks install|status atomcode [--data-dir D]  install/check AtomCode OSC 7501 status hooks (Windows)
+  bridge [serve|install|status|stop|uninstall] [--wt-root D]
+                                desktop hc relay for sandboxed agents (Codex): used automatically when hc pipe is denied
   stats [--json]                team activity summary (tasks, reports, memory, audits)
   info                          print team.json path and summary
 
@@ -2437,7 +2637,7 @@ function probeHc() {
     const rawAll = redact(ls.stderr || ls.stdout);
     const first = rawAll.split(/\r?\n/)[0] || `exit ${ls.status}`;
     if (/cannot access its pipe|os error 5|拒绝访问/i.test(rawAll)) {
-      lsDetail = `hc ls --json failed: ${first} — the core is running but this process cannot open its pipe (Windows sandbox account such as CodexSandboxOffline?). Run team.mjs from a normal desktop PowerShell, or start the agent with its sandbox disabled`;
+      lsDetail = `hc ls --json failed: ${first} — the core is running but this process cannot open its pipe (Windows sandbox account such as CodexSandboxOffline?). Run team.mjs from a normal desktop PowerShell, start the desktop relay once from there with "node ${SCRIPT} bridge install --wt-root <team root>" (a sandboxed agent then uses it automatically), or start the agent with its sandbox disabled`;
     } else {
       lsDetail = `hc ls --json failed: ${first} (is herdr-core running?)`;
     }
@@ -2795,15 +2995,436 @@ function cmdStats(argv) {
   console.log(`totals: ${summary.tasks} tasks, ${summary.reports} reports, ${summary.memory} active memory entries, ${summary.audits.total} audit(s) (${summary.audits.pass} pass)`);
 }
 
-function cmdDoctor(argv) {
-  const { opts, positional } = parseArgs(argv, { bools: ['help'] });
-  if (opts.help) {
-    console.log(`Usage: node team.mjs doctor [repo]
+const BRIDGE_HELP = `hc desktop bridge — runs hc in a normal desktop session on behalf of sandboxed agents
+(e.g. Codex on Windows, whose Windows sandbox account cannot open the herdr-core pipe).
 
-Checks node, git, hc, herdr-app and repo readiness. Also probes hc/herdr-app versions and the
-JSON/flag capabilities team.mjs depends on, with an actionable hint when something is off.`);
+Usage:
+  node team.mjs bridge [serve] [--wt-root <dir>]         run the relay in this (desktop) session
+  node team.mjs bridge install [--wt-root <dir>] [--no-start]
+                                                         create a logon autostart shortcut and start it now
+  node team.mjs bridge status [--wt-root <dir>] [--json]
+  node team.mjs bridge stop [--wt-root <dir>]
+  node team.mjs bridge uninstall [--wt-root <dir>]
+
+When a bridge is running, any team.mjs command whose hc call fails with "cannot access its pipe"
+(or "os error 5") transparently sends that hc request to the bridge and uses its result. The
+sandboxed agent therefore needs no extra flags: run team.mjs as usual.
+
+Requests live in <wt-root>/.bridge/req and responses in <wt-root>/.bridge/res. The bridge only
+executes terminal-command hc subcommands (${BRIDGE_ALLOWED.join(', ')}); it refuses exec/server/file/machine/update.
+Trust note: while the bridge runs, any process that can write to <wt-root>/.bridge can drive hc
+terminals as the desktop user — enable it only for workspaces you trust.
+`;
+
+function appendBridgeLog(paths, msg) {
+  try {
+    fs.appendFileSync(paths.logFile, `[${new Date().toISOString()}] ${msg}\n`);
+  } catch {
+    /* ignore */
+  }
+}
+
+function execBridgeHc(args, timeoutMs) {
+  return new Promise((resolve) => {
+    const isJs = /\.(?:mjs|cjs|js)$/i.test(HC);
+    const bin = isJs ? process.execPath : HC;
+    const full = isJs ? [HC, ...args] : args;
+    let out = '';
+    let err = '';
+    let settled = false;
+    let timer = null;
+    let child = null;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(r);
+    };
+    try {
+      child = spawn(bin, full, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      done({ ok: false, status: 127, stdout: '', stderr: String(e?.message || e) });
+      return;
+    }
+    const cap = 8 * 1024 * 1024;
+    child.stdout.on('data', (d) => {
+      if (out.length < cap) out += d.toString();
+    });
+    child.stderr.on('data', (d) => {
+      if (err.length < cap) err += d.toString();
+    });
+    child.on('error', (e) => done({ ok: false, status: 127, stdout: out, stderr: String(e?.message || e) }));
+    child.on('close', (code) => done({ ok: code === 0, status: code ?? 1, stdout: out, stderr: err }));
+    timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      done({ ok: false, status: 124, stdout: out, stderr: `hc bridge: command timed out after ${Math.round(timeoutMs / 1000)}s` });
+    }, timeoutMs + 5000);
+  });
+}
+
+async function serveBridge(root, opts = {}) {
+  const paths = bridgePaths(root);
+  fs.mkdirSync(paths.reqDir, { recursive: true });
+  fs.mkdirSync(paths.resDir, { recursive: true });
+  const probe = runBin(HC, ['ls', '--json'], { timeout: 15000 });
+  if (!probe.ok) {
+    if (isHcPipeDenied(probe)) {
+      throw new UsageError(
+        'bridge cannot reach herdr-core from this session (pipe access denied, os error 5). ' +
+          `Run it once from a normal desktop PowerShell: node "${SCRIPT}" bridge install --wt-root "${path.resolve(root)}"`
+      );
+    }
+    throw new UsageError(`bridge cannot run hc ls --json: ${redact(probe.stderr || probe.stdout).split(/\r?\n/)[0] || 'hc failed'}`);
+  }
+  const existing = readBridgeStatus(paths.dir);
+  if (existing && existing.alive && existing.pid && existing.pid !== process.pid) {
+    throw new UsageError(`bridge already running for ${root} (pid ${existing.pid}) — use "bridge status" or "bridge stop"`);
+  }
+  const startedAt = Date.now();
+  const state = { pending: 0, stopping: false, lastBeat: 0 };
+  const beat = () => {
+    const now = Date.now();
+    if (now - state.lastBeat < BRIDGE_HEARTBEAT_MS) return;
+    state.lastBeat = now;
+    writeJsonAtomic(paths.statusFile, {
+      pid: process.pid,
+      version: VERSION,
+      wtRoot: root,
+      hc: HC,
+      host: os.hostname(),
+      startedAt,
+      updatedAt: now,
+      pending: state.pending,
+    });
+  };
+  beat();
+  const onSignal = () => {
+    state.stopping = true;
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  const handleFile = async (file) => {
+    if (!file.endsWith('.json')) return;
+    const full = path.join(paths.reqDir, file);
+    let req;
+    try {
+      req = readJson(full);
+    } catch {
+      try {
+        fs.unlinkSync(full);
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    try {
+      fs.unlinkSync(full);
+    } catch {
+      /* ignore */
+    }
+    const id = String(req.id || path.basename(file, '.json'));
+    const resFile = path.join(paths.resDir, `${id}.json`);
+    const args = Array.isArray(req.args) ? req.args.map(String) : null;
+    const sub = args && args.length ? args[0] : '';
+    if (!args || !BRIDGE_ALLOWED.includes(sub)) {
+      writeJsonAtomic(resFile, {
+        id,
+        ok: false,
+        status: 2,
+        stdout: '',
+        stderr: `bridge refused hc subcommand "${sub}" (allowed: ${BRIDGE_ALLOWED.join(', ')})`,
+        ts: Date.now(),
+      });
+      return;
+    }
+    const rawTimeout = Number(req.timeoutMs);
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout, 600000) : 120000;
+    state.pending++;
+    beat();
+    const r = await execBridgeHc(args, timeoutMs);
+    state.pending--;
+    writeJsonAtomic(resFile, { id, ok: r.ok, status: r.status, stdout: r.stdout, stderr: r.stderr, ts: Date.now() });
+    appendBridgeLog(paths, `${id} ${sub} -> ${r.status}`);
+  };
+
+  const sweep = () => {
+    try {
+      for (const f of fs.readdirSync(paths.resDir)) {
+        const fp = path.join(paths.resDir, f);
+        try {
+          if (Date.now() - fs.statSync(fp).mtimeMs > 10 * 60 * 1000) fs.unlinkSync(fp);
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  if (opts.once) {
+    const files = fs.readdirSync(paths.reqDir).filter((f) => f.endsWith('.json'));
+    await Promise.all(files.map(handleFile));
+    try {
+      fs.unlinkSync(paths.statusFile);
+    } catch {
+      /* ignore */
+    }
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
     return;
   }
+
+  const interval = Number.isFinite(opts.interval) && opts.interval >= 20 ? opts.interval : 150;
+  while (!state.stopping) {
+    beat();
+    let files = [];
+    try {
+      files = fs.readdirSync(paths.reqDir).filter((f) => f.endsWith('.json'));
+    } catch {
+      /* ignore */
+    }
+    // Fire concurrently so a long `hc wait` request never blocks other lanes.
+    for (const f of files) handleFile(f);
+    sweep();
+    await new Promise((r) => setTimeout(r, interval));
+  }
+  try {
+    const st = readBridgeStatus(paths.dir);
+    if (st && st.pid === process.pid) fs.unlinkSync(paths.statusFile);
+  } catch {
+    /* ignore */
+  }
+  process.off('SIGINT', onSignal);
+  process.off('SIGTERM', onSignal);
+}
+
+function bridgeShortcutPath(root) {
+  if (!IS_WIN) return null;
+  const startup = path.join(
+    process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
+    'Microsoft',
+    'Windows',
+    'Start Menu',
+    'Programs',
+    'Startup'
+  );
+  const tag = crypto.createHash('sha1').update(path.resolve(root).toLowerCase()).digest('hex').slice(0, 8);
+  return path.join(startup, `herdr-hc-team-bridge-${tag}.lnk`);
+}
+
+function installBridgeShortcut(root) {
+  if (!IS_WIN) return null;
+  const lnk = bridgeShortcutPath(root);
+  fs.mkdirSync(path.dirname(lnk), { recursive: true });
+  const tag = path.basename(lnk, '.lnk');
+  const psFile = path.join(os.tmpdir(), `${tag}.ps1`);
+  const esc = (s) => String(s).replace(/'/g, "''");
+  const resolved = path.resolve(root);
+  const ps = [
+    `$s = (New-Object -ComObject WScript.Shell).CreateShortcut('${esc(lnk)}')`,
+    `$s.TargetPath = '${esc(process.execPath)}'`,
+    `$s.Arguments = '"${esc(SCRIPT)}" bridge serve --wt-root "${esc(resolved)}"'`,
+    `$s.WorkingDirectory = '${esc(path.dirname(resolved))}'`,
+    '$s.WindowStyle = 7',
+    "$s.Description = 'herdr-hc-team desktop bridge'",
+    '$s.Save()',
+    '',
+  ].join('\r\n');
+  fs.writeFileSync(psFile, `\ufeff${ps}`, 'utf8');
+  const r = exec('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psFile], { timeout: 30000 });
+  try {
+    fs.unlinkSync(psFile);
+  } catch {
+    /* ignore */
+  }
+  if (!r.ok) throw new Error(`could not create Startup shortcut: ${redact(r.stderr || r.stdout)}`);
+  return lnk;
+}
+
+function startBridgeDetached(root) {
+  const resolved = path.resolve(root);
+  const paths = bridgePaths(resolved);
+  fs.mkdirSync(paths.reqDir, { recursive: true });
+  fs.mkdirSync(paths.resDir, { recursive: true });
+  const out = fs.openSync(paths.logFile, 'a');
+  let child;
+  try {
+    child = spawn(process.execPath, [SCRIPT, 'bridge', 'serve', '--wt-root', resolved], {
+      detached: true,
+      windowsHide: true,
+      stdio: ['ignore', out, out],
+    });
+  } finally {
+    try {
+      fs.closeSync(out);
+    } catch {
+      /* ignore */
+    }
+  }
+  child.unref();
+  for (let i = 0; i < 50; i++) {
+    sleepSync(150);
+    const st = readBridgeStatus(paths.dir);
+    if (st && st.alive) return st;
+  }
+  throw new Error(`bridge did not become ready — check ${paths.logFile}`);
+}
+
+function cmdBridge(argv) {
+  const { opts, positional } = parseArgs(argv, {
+    values: ['wt-root', 'interval'],
+    bools: ['help', 'json', 'once', 'no-start'],
+  });
+  if (opts.help) {
+    console.log(BRIDGE_HELP);
+    return;
+  }
+  const sub = (positional[0] || 'serve').toLowerCase();
+  if (!['serve', 'install', 'status', 'stop', 'uninstall'].includes(sub)) {
+    throw new UsageError(`unknown bridge action "${sub}" — use serve | install | status | stop | uninstall`);
+  }
+  let root = null;
+  try {
+    root = path.resolve(opts.wtRoot || findTeamRoot(process.cwd()));
+  } catch {
+    root = opts.wtRoot ? path.resolve(opts.wtRoot) : null;
+  }
+  if (!root) throw new UsageError('no team.json found — pass --wt-root <team root>');
+  const paths = bridgePaths(root);
+  ACTIVE_WT_ROOT = root;
+  if (sub === 'serve') {
+    return serveBridge(root, { once: !!opts.once, interval: Number(opts.interval) });
+  }
+  if (sub === 'status') {
+    const st = readBridgeStatus(paths.dir);
+    const info =
+      st && st.alive
+        ? {
+            running: true,
+            pid: st.pid,
+            root: root,
+            hc: st.hc,
+            version: st.version,
+            heartbeatAgeMs: st.ageMs,
+            pending: st.pending || 0,
+          }
+        : {
+            running: false,
+            root: root,
+            hint: `start it once from a desktop PowerShell: node "${SCRIPT}" bridge install --wt-root "${root}"`,
+          };
+    if (opts.json) console.log(JSON.stringify(info, null, 2));
+    else if (info.running) {
+      console.log(
+        `bridge: running (pid ${info.pid}, heartbeat ${Math.round(info.heartbeatAgeMs / 100) / 10}s ago, pending ${info.pending}) — ${info.root}`
+      );
+    } else {
+      console.log(`bridge: not running for ${info.root}\n${info.hint}`);
+    }
+    return;
+  }
+  if (sub === 'stop') {
+    const st = readBridgeStatus(paths.dir);
+    if (!st || !st.pid || !st.alive) {
+      try {
+        fs.unlinkSync(paths.statusFile);
+      } catch {
+        /* no stale status */
+      }
+      console.log('bridge: not running');
+      return;
+    }
+    try {
+      process.kill(st.pid);
+    } catch (e) {
+      if (e && e.code !== 'ESRCH') throw new Error(`could not stop bridge pid ${st.pid}: ${e.message}`);
+    }
+    for (let i = 0; i < 30; i++) {
+      if (!bridgePidAlive(st.pid)) break;
+      sleepSync(100);
+    }
+    if (bridgePidAlive(st.pid)) throw new Error(`bridge pid ${st.pid} is still alive after stop`);
+    try {
+      const now = readJson(paths.statusFile);
+      if (Number(now.pid) === Number(st.pid)) fs.unlinkSync(paths.statusFile);
+    } catch {
+      /* already removed by the bridge on graceful exit */
+    }
+    console.log(`bridge: stopped (pid ${st.pid})`);
+    return;
+  }
+  if (sub === 'install') {
+    const probe = runBin(HC, ['ls', '--json'], { timeout: 15000 });
+    if (!probe.ok && isHcPipeDenied(probe)) {
+      throw new UsageError(
+        'bridge install must run in a normal desktop PowerShell — this session cannot access the herdr-core pipe (os error 5)'
+      );
+    }
+    const shortcut = installBridgeShortcut(root);
+    let st = readBridgeStatus(paths.dir);
+    if (!(st && st.alive) && !opts.noStart) st = startBridgeDetached(root);
+    console.log(`bridge: installed for ${root}`);
+    if (shortcut) console.log(`autostart: ${shortcut} (runs at Windows logon)`);
+    else console.log(`autostart: not configured on ${process.platform} — run: node "${SCRIPT}" bridge serve --wt-root "${root}"`);
+    if (st && st.alive) console.log(`bridge: running (pid ${st.pid})`);
+    else console.log('bridge: not started (--no-start)');
+    return;
+  }
+  if (sub === 'uninstall') {
+    const lnk = bridgeShortcutPath(root);
+    if (lnk && fs.existsSync(lnk)) {
+      fs.unlinkSync(lnk);
+      console.log(`removed autostart: ${lnk}`);
+    } else if (IS_WIN) {
+      console.log('autostart: none found');
+    }
+    const st = readBridgeStatus(paths.dir);
+    if (st && st.alive && st.pid) {
+      try {
+        process.kill(st.pid);
+        for (let i = 0; i < 30 && bridgePidAlive(st.pid); i++) sleepSync(100);
+        console.log(`stopped bridge pid ${st.pid}`);
+      } catch (e) {
+        if (e && e.code !== 'ESRCH') console.log(`could not stop bridge pid ${st.pid}: ${e.message}`);
+      }
+    }
+    try {
+      const still = readJson(paths.statusFile);
+      if (!bridgePidAlive(Number(still.pid))) fs.unlinkSync(paths.statusFile);
+    } catch {
+      /* no status file */
+    }
+    console.log('bridge: uninstalled');
+  }
+}
+
+function cmdDoctor(argv) {
+  const { opts, positional } = parseArgs(argv, { values: ['wt-root'], bools: ['help'] });
+  if (opts.help) {
+    console.log(`Usage: node team.mjs doctor [repo] [--wt-root <dir>]
+
+Checks node, git, hc, herdr-app and repo readiness. Also probes hc/herdr-app versions and the
+JSON/flag capabilities team.mjs depends on, with an actionable hint when something is off.
+With a team root (--wt-root or discovered from cwd), also reports whether the desktop hc bridge
+is running (needed when this command runs inside a Windows sandbox such as CodexSandboxOffline).`);
+    return;
+  }
+  let bridgeRoot = null;
+  if (opts.wtRoot) bridgeRoot = path.resolve(opts.wtRoot);
+  else {
+    try {
+      bridgeRoot = findTeamRoot(process.cwd());
+    } catch {
+      bridgeRoot = null;
+    }
+  }
+  if (bridgeRoot) ACTIVE_WT_ROOT = bridgeRoot;
   const checks = [];
   const nodeMajor = Number(process.versions.node.split('.')[0]);
   checks.push(['node >= 18', nodeMajor >= 18, process.versions.node, true]);
@@ -2812,12 +3433,24 @@ JSON/flag capabilities team.mjs depends on, with an actionable hint when somethi
   checks.push(['git', g.ok, g.ok ? g.stdout.trim() : 'missing', true]);
 
   const h = runBin(HC, ['--version'], { timeout: 8000 });
+  const hDenied = !h.ok && (isHcPipeDenied(h) || /os error 5|拒绝访问/i.test(`${h.stderr || ''}\n${h.stdout || ''}`));
   checks.push([
     'hc (herdr-core)',
     h.ok,
-    h.ok ? (h.stdout || h.stderr).trim().split(/\r?\n/)[0] : 'missing (install herdr-core or set HC_BIN)',
+    h.ok ? (h.stdout || h.stderr).trim().split(/\r?\n/)[0] : hDenied ? 'installed but pipe access denied (cannot access its pipe)' : 'missing (install herdr-core or set HC_BIN)',
     true,
   ]);
+  if (hDenied) {
+    checks.push([
+      'hc pipe',
+      false,
+      `this process cannot open the herdr-core pipe (Windows sandbox account such as CodexSandboxOffline?). ` +
+        `Run team.mjs from a normal desktop PowerShell, start the desktop relay once from there with ` +
+        `"node ${SCRIPT} bridge install --wt-root <team root>" (a sandboxed agent then uses it automatically), ` +
+        `or start the agent with its sandbox disabled`,
+      false,
+    ]);
+  }
   if (h.ok) {
     const p = probeHc();
     const capsOk = p.lsOk && p.helpOk;
@@ -2839,6 +3472,19 @@ JSON/flag capabilities team.mjs depends on, with an actionable hint when somethi
         : `${bad.join('; ')} — update herdr-core (hc --version / hc ls --json) or check HC_BIN`;
     }
     checks.push(['hc capabilities', capsOk, detail, true]);
+  }
+
+  if (bridgeRoot) {
+    const bs = readBridgeStatus(bridgePaths(bridgeRoot).dir);
+    const okB = !!(bs && bs.alive);
+    checks.push([
+      'hc bridge',
+      okB,
+      okB
+        ? `running (pid ${bs.pid}, heartbeat ${Math.round(bs.ageMs / 100) / 10}s ago)`
+        : `not running (optional; needed if this process is sandboxed — desktop PowerShell: node "${SCRIPT}" bridge install --wt-root "${bridgeRoot}")`,
+      false,
+    ]);
   }
 
   const aVer = appVersion();
@@ -2951,6 +3597,8 @@ function main(argv = process.argv.slice(2)) {
     case 'doctor':
       cmdDoctor(rest);
       break;
+    case 'bridge':
+      return cmdBridge(rest);
     default:
       throw new UsageError(`unknown command "${cmd}". Run with --help.`);
   }
@@ -2958,15 +3606,15 @@ function main(argv = process.argv.slice(2)) {
 
 const invokedPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : '';
 if (invokedPath === resolveKeyUrl()) {
-  try {
-    main();
-  } catch (e) {
-    if (e instanceof UsageError) {
-      console.error(`error: ${e.message}`);
-      process.exitCode = 2;
-    } else {
-      console.error(`error: ${e?.message || e}`);
-      process.exitCode = 1;
-    }
-  }
+  Promise.resolve()
+    .then(() => main())
+    .catch((e) => {
+      if (e instanceof UsageError) {
+        console.error(`error: ${e.message}`);
+        process.exitCode = 2;
+      } else {
+        console.error(`error: ${e?.message || e}`);
+        process.exitCode = 1;
+      }
+    });
 }

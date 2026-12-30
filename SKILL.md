@@ -1,6 +1,6 @@
 ---
 name: herdr-hc-team
-description: Run a multi-agent coding team natively on the new Herdr desktop app (herdr-app) and herdr-core (hc). One lead orchestrator plus 2-4 (up to 8) role-tagged workers (implementer, reviewer, tester, analyst, auditor), each in its own git worktree and Herdr tab, with typed persistent memory, an optional gated proposal workflow, an independent audit gate for hard-to-undo tasks, evidence-based acceptance with automatic verify, a heavy-job lock, AtomCode status hooks, and crash recovery. Use when the user asks to start a team, spin up workers, delegate coding tasks to parallel agents, coordinate multiple coding agents, or recover or stop a team - on Windows, macOS, or Linux. Not for the legacy `herdr` CLI.
+description: Run a multi-agent coding team natively on the new Herdr desktop app (herdr-app) and herdr-core (hc). One lead orchestrator plus 2-4 (up to 8) role-tagged workers (implementer, reviewer, tester, analyst, auditor), each in its own git worktree and Herdr tab, with typed persistent memory, an optional gated proposal workflow, an independent audit gate for hard-to-undo tasks, evidence-based acceptance with automatic verify, a heavy-job lock, AtomCode status hooks, a desktop hc bridge for sandboxed Codex on Windows, and crash recovery. Use when the user asks to start a team, spin up workers, delegate coding tasks to parallel agents, coordinate multiple coding agents, or recover or stop a team - on Windows, macOS, or Linux. Not for the legacy `herdr` CLI.
 ---
 
 # herdr-hc-team
@@ -25,6 +25,12 @@ Do **not** use it for a single-file edit or a quick question — just do the wor
 - `hc` on `PATH` — required. `git` and Node.js 18+ — required.
 - `herdr-app` on `PATH` with its window open — optional; without it workers run via `hc run --bg`.
 - Read `hc --skill` / `herdr-app --skill` if unsure about their flags.
+- **Windows sandbox (Codex)**: if `hc ls --json` fails with `cannot access its pipe` / `os error 5`,
+  you are in a sandbox. If `<team root>/.bridge/status.json` is fresh, team.mjs uses the desktop
+  bridge automatically — just run commands normally. If not, tell the user to run once in a normal
+  desktop PowerShell: `node <skill-dir>/scripts/team.mjs bridge install --wt-root <team root>`.
+- **Codex agents**: pass the native `codex.exe` (not the npm `.cmd` wrapper); team.mjs appends
+  `--no-daemon` and `--add-dir <team root>` automatically.
 
 ## 60-second quick start (lead)
 
@@ -155,7 +161,7 @@ STATUS: done — one line summary
 |---|---|
 | [`references/COMMANDS.md`](references/COMMANDS.md) | Every command, flag, exit code, JSON field, env var. |
 | [`references/PROTOCOL.md`](references/PROTOCOL.md) | Normative rules: roles, decision levels, memory, gated workflow, acceptance gate, lock, recovery, teardown. |
-| [`references/TROUBLESHOOTING.md`](references/TROUBLESHOOTING.md) | Startup dialogs, `unknown` status, AtomCode OSC hooks, verify/accept failures, worktree and lock issues. |
+| [`references/TROUBLESHOOTING.md`](references/TROUBLESHOOTING.md) | Startup dialogs, `unknown` status, AtomCode OSC hooks, Windows pipe denial and the desktop bridge, verify/accept failures, worktree and lock issues. |
 | [`templates/task-template.md`](templates/task-template.md) | Task shape + a complete worked example. |
 | [`templates/roles/`](templates/roles/) | Role prompts injected into every worker bootstrap. |
 | [`templates/TEAM.md`](templates/TEAM.md) | Source of the generated team rulebook. |
