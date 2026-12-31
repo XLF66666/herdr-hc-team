@@ -1071,7 +1071,8 @@ test('isHcPipeDenied detects Windows pipe access denial', () => {
 });
 
 test('normalizeAgentArgv adds --no-daemon and --add-dir for Codex; rejects .cmd wrappers', () => {
-  const wt = 'E:\\proj\\demo-hc-team';
+  // Use a host-native absolute path so the assertion holds on Windows, macOS and Linux.
+  const wt = path.resolve('demo-hc-team');
   const codex = normalizeAgentArgv(['C:/bin/codex.exe'], wt);
   assert.deepEqual(codex, ['C:/bin/codex.exe', '--no-daemon', '--add-dir', wt]);
   const explicit = normalizeAgentArgv(['C:/bin/codex.exe', '--no-daemon', '--add-dir', wt, '--model', 'x'], wt);
